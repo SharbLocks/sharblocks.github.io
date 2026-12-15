@@ -342,6 +342,46 @@ def wx_mult(team, stat):
     if not e_: return 1.0
     return e_["pass"] if stat in PASS_STATS else e_["rush"] if stat in RUSH_STATS else (e_["pass"] + e_["rush"]) / 2
 
+
+# ---------------- injury ripple effects (teammates & opponents) ----------------
+recent_wk = pw[pw.week >= pw.week.max() - 3]
+use = recent_wk.groupby(["team", "player_id"])[["targets", "carries", "attempts"]].mean().reset_index()
+played_recent = set(pw[pw.week >= pw.week.max() - 1].player_id)
+ripple = {}  # team -> dict
+for t_, U in use.groupby("team"):
+    U = U[U.player_id.isin(played_recent)]
+    out_ids = [p_ for p_ in U.player_id if avail(p_)[0] in ("out", "doubt")]
+    act = U[~U.player_id.isin(out_ids)]; gone = U[U.player_id.isin(out_ids)]
+    isrb = lambda df: df[df.player_id.map(lambda i: latest.loc[i].position_group if i in latest.index else "") == "RB"]
+    vt, vc = float(gone.targets.sum()), float(isrb(gone).carries.sum())
+    at, ac = float(act.targets.sum()) or 1.0, float(isrb(act).carries.sum()) or 1.0
+    qb_out = None
+    qbs_t = U[U.attempts > 10].sort_values("attempts", ascending=False)
+    if len(qbs_t) and qbs_t.iloc[0].player_id in out_ids: qb_out = qbs_t.iloc[0].player_id
+    names = lambda ids, col: ", ".join(latest.loc[i].player_display_name for i in ids if i in latest.index and float(U[U.player_id == i][col].iloc[0]) >= 3)
+    ripple[t_] = {"tg": min(1.3, 1 + vt / at), "cr": min(1.3, 1 + vc / ac), "qb_out": qb_out,
+                  "tg_names": names([i for i in out_ids if i not in ([qb_out] if qb_out else [])], "targets"), "cr_names": names([i for i in out_ids if i in latest.index and latest.loc[i].position_group == "RB"], "carries"), "vt": vt, "vc": vc}
+# opponent's top coverage defender out?
+cov_out = {}
+for t_ in TEAMS:
+    dbs_ = [p for p in players if p["team"] == t_ and p["grp"] == "DB" and p["id"] in played_recent]
+    dbs_.sort(key=lambda p: -(p["tot"]["dint"] * 3 + p["tot"]["pd"]))
+    o_ = [p["name"] for p in dbs_[:2] if avail(p["id"])[0] in ("out", "doubt")]
+    if o_: cov_out[t_] = o_
+def inj_mult(team, opp_, pos, stat):
+    """multiplier + plain-English notes from injuries on his team and the opponent"""
+    R_ = ripple.get(team); m, notes = 1.0, []
+    if R_:
+        if stat in ("rec", "recyd", "rectd", "tgt") and R_["tg"] > 1.03 and R_["tg_names"]:
+            m *= 1 + (R_["tg"] - 1) * 0.8; notes.append(f"More targets available: {R_['tg_names']} out ({R_['vt']:.0f} targets/game to replace)")
+        if stat in ("ryd", "car", "rtd") and pos == "RB" and R_["cr"] > 1.03 and R_["cr_names"]:
+            m *= 1 + (R_["cr"] - 1) * 0.8; notes.append(f"More carries available: {R_['cr_names']} out ({R_['vc']:.0f} carries/game to replace)")
+        if R_["qb_out"] and pos in ("WR", "TE", "RB") and stat in ("rec", "recyd", "rectd", "tgt"):
+            m *= 0.9; notes.append(f"Backup QB likely: {latest.loc[R_['qb_out']].player_display_name} is out")
+    if opp_ in cov_out and stat in ("rec", "recyd", "rectd", "pyd", "ptd"):
+        m *= 1.04; notes.append(f"{opp_} missing top cover man: {', '.join(cov_out[opp_])}")
+    return m, notes
+
 # ---------------- prop picks for next week ----------------
 from math import erf, sqrt, exp
 Phi = lambda x: 0.5 * (1 + erf(x / sqrt(2)))
@@ -392,7 +432,8 @@ if next_week:
             except KeyError: oa = la = None
             fac = 1.0
             if oa is not None and la: fac = max(0.82, min(1.18, 1 + 0.5 * (oa / la - 1)))
-            proj = base * fac * wx_mult(tm_, sk)
+            im_, inotes = inj_mult(tm_, o, pos, sk if sk != "qbryd" else "ryd")
+            proj = base * fac * wx_mult(tm_, sk) * im_
             if sk == "anytd":
                 lam = proj; prob = 1 - exp(-lam); hits = int((v >= 1).sum()); T = 1
                 if prob < 0.5: continue
@@ -440,6 +481,7 @@ if next_week:
             if risk is None and last3 < 0.8 * mean: risk = f"Trending down lately ({last3:.1f} over the last 3)"
             e_ = wxe.get(tm_) or {}
             if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + e_["notes"][0])
+            reasons.extend("Injuries: " + n_ for n_ in inotes)
             if av == "q": risk = f"Listed {avl}, may not play"
             props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
                           "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None, "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
@@ -492,7 +534,7 @@ if next_week:
             try: fac = max(0.82, min(1.18, 1 + 0.5 * (allow.loc[(o, pos), col] / lg_allow.loc[pos, col] - 1)))
             except Exception: fac = 1.0
             f2 = fac * (zf if k not in ("car", "tgt", "int") else 1 + (zf - 1) * 0.4)
-            pj = base * max(0.75, min(1.25, f2)) * wx_mult(tm_, k)
+            pj = base * max(0.75, min(1.25, f2)) * wx_mult(tm_, k) * inj_mult(tm_, o, pos, k)[0]
             sd = max(v.std(ddof=1) if len(v) > 1 else 0, 0.3 * max(base, 0.01))
             stats[k] = [r(pj, 1), r(max(0, pj - 0.67 * sd), 0 if pj > 5 else 1), r(pj + 0.67 * sd, 0 if pj > 5 else 1)]
         # strengths & weaknesses
@@ -518,7 +560,8 @@ if next_week:
         dw = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("+")]
         ds = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("−")]
         projections[pid] = {"opp": o, "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None,
-                            "wx": (wxe.get(tm_) or {}).get("notes", []), "edge": edge, "stats": stats,
+                            "wx": (wxe.get(tm_) or {}).get("notes", []),
+                            "injn": sorted(set(n_ for k_ in ("tgt", "car") for n_ in inj_mult(tm_, o, pos, k_)[1])), "edge": edge, "stats": stats,
                             "strengths": st[:4], "weaknesses": wk[:3], "oppWeak": dw[:4], "oppStrong": ds[:3],
                             "watch": watch.get(o, {}).get("run" if pos == "RB" else "rush" if pos == "QB" else "cov", [])}
 
