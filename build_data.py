@@ -305,33 +305,60 @@ def get_weather(g_):
     if g_.get("neutral") or h_ not in STAD: return {"indoor": None, "text": "Neutral site, weather not checked"}
     try:
         lat, lon = STAD[h_]
-        q = urllib.parse.urlencode({"latitude": lat, "longitude": lon, "hourly": "temperature_2m,precipitation,precipitation_probability,snowfall,wind_speed_10m,wind_gusts_10m",
+        q = urllib.parse.urlencode({"latitude": lat, "longitude": lon, "hourly": "temperature_2m,apparent_temperature,precipitation,precipitation_probability,rain,snowfall,wind_speed_10m,wind_gusts_10m,weather_code,visibility,relative_humidity_2m",
                                     "temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "precipitation_unit": "inch",
                                     "timezone": "America/New_York", "start_date": g_["day"], "end_date": g_["day"]})
         with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + q, timeout=20) as resp: w = json.load(resp)["hourly"]
         hr = int(str(g_["time"]).split(":")[0]); idx = [i for i, t in enumerate(w["time"]) if hr <= int(t[11:13]) <= hr + 3]
         if not idx: return {"indoor": False, "text": "Forecast not available yet"}
         avg = lambda k: float(np.mean([w[k][i] or 0 for i in idx])); mx = lambda k: float(max(w[k][i] or 0 for i in idx))
-        return {"indoor": False, "temp": round(avg("temperature_2m")), "wind": round(avg("wind_speed_10m")), "gust": round(mx("wind_gusts_10m")),
-                "rainPct": round(mx("precipitation_probability")), "precip": round(sum(w["precipitation"][i] or 0 for i in idx), 2),
-                "snow": round(sum(w["snowfall"][i] or 0 for i in idx), 1)}
+        codes = [int(w["weather_code"][i] or 0) for i in idx]; worst = max(codes)
+        COND = {0: "Clear", 1: "Mostly clear", 2: "Partly cloudy", 3: "Cloudy", 45: "Fog", 48: "Freezing fog", 51: "Light drizzle", 53: "Drizzle",
+                55: "Heavy drizzle", 56: "Freezing drizzle", 57: "Freezing drizzle", 61: "Light rain", 63: "Rain", 65: "Heavy rain", 66: "Freezing rain",
+                67: "Freezing rain", 71: "Light snow", 73: "Snow", 75: "Heavy snow", 77: "Snow grains", 80: "Rain showers", 81: "Rain showers",
+                82: "Heavy showers", 85: "Snow showers", 86: "Heavy snow showers", 95: "Thunderstorms", 96: "Thunderstorms with hail", 99: "Thunderstorms with hail"}
+        return {"indoor": False, "temp": round(avg("temperature_2m")), "feels": round(avg("apparent_temperature")), "wind": round(avg("wind_speed_10m")),
+                "gust": round(mx("wind_gusts_10m")), "rainPct": round(mx("precipitation_probability")),
+                "precip": round(sum(w["precipitation"][i] or 0 for i in idx), 2), "rain": round(sum(w["rain"][i] or 0 for i in idx), 2),
+                "snow": round(sum(w["snowfall"][i] or 0 for i in idx), 1), "code": worst, "cond": COND.get(worst, "Mixed"),
+                "vis": round(min(w["visibility"][i] or 99999 for i in idx)), "hum": round(avg("relative_humidity_2m"))}
     except Exception as e:
         print("weather failed", g_["away"], g_["home"], e); return {"indoor": None, "text": "Forecast unavailable"}
-def wx_effect(w):
-    """multipliers for passing / rushing stats, point change for the game total, and plain-English notes"""
-    if not w or not w.get("temp") and w.get("temp") != 0: return {"pass": 1.0, "rush": 1.0, "pts": 0.0, "notes": []}
+def wx_effect(w, home=None):
+    """multipliers for passing / rushing stats, point change for the game total, and plain-English notes.
+    Looks at wind, gusts, rain, snow, freezing precipitation, thunderstorms, fog, cold, wind chill, heat and altitude."""
     pf, rf, pts, notes = 1.0, 1.0, 0.0, []
+    if home == "DEN": pts += 0.5; notes.append("Mile-high altitude helps kickers and tires defenses")
+    if not w or w.get("temp") is None: return {"pass": pf, "rush": rf, "pts": pts, "notes": notes}
+    code = w.get("code", 0); feels = w.get("feels", w["temp"]); rain_in = w.get("rain", w["precip"]); snow = w["snow"]; likely = w["rainPct"] >= 40
+    # wind (gusts count too)
     wind = max(w["wind"], w["gust"] * 0.6)
-    if wind >= 20: pf *= 0.86; pts -= 5; notes.append(f"Strong wind ({w['wind']} mph, gusts {w['gust']}) hurts passing and kicking")
+    if wind >= 25: pf *= 0.80; pts -= 7; notes.append(f"Very strong wind ({w['wind']} mph, gusts {w['gust']}): deep passing and field goals suffer a lot")
+    elif wind >= 20: pf *= 0.86; pts -= 5; notes.append(f"Strong wind ({w['wind']} mph, gusts {w['gust']}) hurts passing and kicking")
     elif wind >= 15: pf *= 0.92; pts -= 3; notes.append(f"Windy ({w['wind']} mph, gusts {w['gust']}) cuts into passing")
-    elif wind >= 12: pf *= 0.97; pts -= 1; notes.append(f"Breezy ({w['wind']} mph)")
-    if w["snow"] >= 0.3: pf *= 0.92; rf *= 1.03; pts -= 3; notes.append(f"Snow expected ({w['snow']} in), favors the run game")
-    elif w["precip"] >= 0.1 and w["rainPct"] >= 50: pf *= 0.94; rf *= 1.03; pts -= 2; notes.append(f"Rain likely ({w['rainPct']}%), sloppier passing")
-    if w["temp"] <= 20: pf *= 0.97; pts -= 1.5; notes.append(f"Very cold ({w['temp']}°F)")
+    elif wind >= 11: pf *= 0.97; pts -= 1; notes.append(f"Breezy ({w['wind']} mph, gusts {w['gust']})")
+    # snow
+    if snow >= 1.0: pf *= 0.86; rf *= 1.04; pts -= 5; notes.append(f"Heavy snow ({snow} in): slick field and poor footing, teams run more")
+    elif snow >= 0.3: pf *= 0.92; rf *= 1.03; pts -= 3; notes.append(f"Snow ({snow} in) favors the run game")
+    elif snow >= 0.1 or code in (71, 77, 85): pf *= 0.96; pts -= 1.5; notes.append(f"Light snow possible ({snow} in)")
+    # rain / freezing rain (only when it's actually likely)
+    if code in (56, 57, 66, 67): pf *= 0.90; rf *= 1.02; pts -= 4; notes.append("Freezing rain: icy ball and field, more fumbles")
+    elif likely and rain_in >= 0.4: pf *= 0.90; rf *= 1.03; pts -= 4; notes.append(f"Heavy rain ({rain_in} in, {w['rainPct']}% chance): wet ball, more drops and fumbles")
+    elif likely and rain_in >= 0.15: pf *= 0.94; rf *= 1.02; pts -= 2.5; notes.append(f"Steady rain ({rain_in} in, {w['rainPct']}% chance) makes passing sloppier")
+    elif likely and rain_in >= 0.03: pf *= 0.97; pts -= 1; notes.append(f"Light rain ({rain_in} in, {w['rainPct']}% chance)")
+    # thunderstorms (possible lightning delays) and fog
+    if code >= 95: pf *= 0.96; pts -= 1.5; notes.append("Thunderstorms: possible lightning delay and gusty rain")
+    if code in (45, 48) or w.get("vis", 99999) < 1000: pf *= 0.95; pts -= 1; notes.append("Fog: low visibility hurts deep passes")
+    # cold / wind chill and heat
+    if feels <= 5: pf *= 0.94; pts -= 3; notes.append(f"Bitter cold (feels like {feels}°F): hard to grip and catch")
+    elif feels <= 20: pf *= 0.97; pts -= 1.5; notes.append(f"Very cold (feels like {feels}°F)")
+    elif feels <= 32: pts -= 0.5; notes.append(f"Cold (feels like {feels}°F)")
+    if w["temp"] >= 90: rf *= 0.98; pts -= 0.5; notes.append(f"Hot ({w['temp']}°F, {w.get('hum', 0)}% humidity): players tire late")
     return {"pass": pf, "rush": rf, "pts": pts, "notes": notes}
 weather = {}; wxe = {}
 for g_ in sched:
-    key = g_["away"] + "@" + g_["home"]; w = get_weather(g_); weather[key] = w; e_ = wx_effect(w)
+    key = g_["away"] + "@" + g_["home"]; w = get_weather(g_); weather[key] = w
+    e_ = wx_effect(w if not w.get("indoor") else None, g_["home"] if not g_.get("neutral") else None)
     g_["wx"] = w
     for t_ in (g_["away"], g_["home"]):
         if t_ not in wxe and opp.get(t_) in (g_["away"], g_["home"]): wxe[t_] = e_
@@ -480,7 +507,7 @@ if next_week:
             if risk is None and rk_ and rk_ <= 8: risk = f"{o} is one of the stingier defenses vs {PL[pos]}"
             if risk is None and last3 < 0.8 * mean: risk = f"Trending down lately ({last3:.1f} over the last 3)"
             e_ = wxe.get(tm_) or {}
-            if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + e_["notes"][0])
+            if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + "; ".join(e_["notes"]))
             reasons.extend("Injuries: " + n_ for n_ in inotes)
             if av == "q": risk = f"Listed {avl}, may not play"
             props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
