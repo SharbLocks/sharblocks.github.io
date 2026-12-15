@@ -1,10 +1,12 @@
-name: Weekly stats update
+name: Stats update
 on:
   schedule:
-    - cron: "17 13 * * 2"   # Tuesdays ~8:17am Eastern
+    - cron: "17 13 * * *"   # every day ~8:17am Eastern (stats, injury report, weather)
+    - cron: "47 15 * * 0"   # Sundays ~10:47am Eastern, right before the 1pm games
   workflow_dispatch: {}      # lets you run it by hand from the Actions tab
 permissions:
   contents: write
+concurrency: stats-update
 jobs:
   update:
     runs-on: ubuntu-latest
@@ -24,5 +26,5 @@ jobs:
           git config user.name "sharblocks-bot"
           git config user.email "actions@users.noreply.github.com"
           git add index.html
-          git diff --cached --quiet || git commit -m "Weekly stats update"
+          git diff --cached --quiet || git commit -m "Stats update"
           git push
