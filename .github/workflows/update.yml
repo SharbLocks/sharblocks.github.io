@@ -2,7 +2,11 @@ name: Stats update
 on:
   schedule:
     - cron: "17 13 * * *"   # every day ~8:17am Eastern (stats, injury report, weather)
-    - cron: "47 15 * * 0"   # Sundays ~10:47am Eastern, right before the 1pm games
+    - cron: "47 22 * * 4"   # Thursday ~5:47pm Eastern, before Thursday night
+    - cron: "47 20 * * 6"   # Saturday ~3:47pm Eastern, before Saturday games
+    - cron: "47 15 * * 0"   # Sunday ~10:47am Eastern, before the 1pm games
+    - cron: "47 19 * * 0"   # Sunday ~2:47pm Eastern, before the late games
+    - cron: "47 22 * * 1"   # Monday ~5:47pm Eastern, before Monday night
   workflow_dispatch: {}      # lets you run it by hand from the Actions tab
 permissions:
   contents: write
