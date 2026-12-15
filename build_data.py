@@ -12,12 +12,16 @@ FILES = {
     "pw": f"{B}/stats_player/stats_player_week_{SEASON}.parquet",
     "pbp": f"{B}/pbp/play_by_play_{SEASON}.parquet",
     "ros": f"{B}/rosters/roster_{SEASON}.parquet",
+    "inj": f"{B}/injuries/injuries_{SEASON}.parquet",
     "games": "https://raw.githubusercontent.com/nflverse/nfldata/master/data/games.csv",
 }
 paths = {}
 for k, u in FILES.items():
     p = os.path.join(RAW, os.path.basename(u)); paths[k] = p
-    urllib.request.urlretrieve(u, p)
+    try: urllib.request.urlretrieve(u, p)
+    except Exception as e:
+        if k == "inj": paths[k] = None; print("injury report not available:", e)
+        else: raise
 
 pw = pd.read_parquet(paths["pw"]); pw = pw[pw.season_type == "REG"]
 pbp = pd.read_parquet(paths["pbp"]); pbp = pbp[pbp.season_type == "REG"]
@@ -198,7 +202,9 @@ if next_week:
     wk = games[games.result.isna() & (games.week <= next_week)].sort_values(["gameday", "gametime"])
     opp = {}; gweek = {}
     for _, gm in wk.iterrows():
-        sched.append({"away": gm.away_team, "home": gm.home_team, "day": gm.gameday, "time": gm.gametime, "week": int(gm.week)})
+        sched.append({"away": gm.away_team, "home": gm.home_team, "day": gm.gameday, "time": gm.gametime, "week": int(gm.week),
+                      "weekday": gm.weekday, "roof": None if pd.isna(gm.roof) else gm.roof, "neutral": gm.location == "Neutral",
+                      "stadium": None if pd.isna(gm.stadium) else gm.stadium})
         for a_, b_ in ((gm.home_team, gm.away_team), (gm.away_team, gm.home_team)):
             if a_ not in opp: opp[a_] = b_; gweek[a_] = int(gm.week)  # a team's next game comes first
     pbyid = {p["id"]: p for p in players}
@@ -252,6 +258,90 @@ if next_week:
     matchups.sort(key=lambda m: -(m["edge"] or 0))
 
 
+
+# ---------------- injuries & weather ----------------
+import urllib.parse
+# injury report: the official game-status list for each team's upcoming game week
+inj = {}
+if paths.get("inj"):
+    try:
+        ij = pd.read_parquet(paths["inj"]); ij = ij[ij.season_type == "REG"] if "season_type" in ij else ij
+        for _, x in ij.iterrows():
+            t_ = x.team
+            if gweek.get(t_) != int(x.week): continue  # only the report for the team's next game
+            st_ = None if pd.isna(x.report_status) else str(x.report_status)
+            inj[x.gsis_id] = {"status": st_, "injury": None if pd.isna(x.report_primary_injury) else str(x.report_primary_injury),
+                              "practice": None if pd.isna(x.practice_status) else str(x.practice_status)}
+    except Exception as e: print("injury parse failed:", e)
+# roster status (injured reserve, practice squad, cut, etc.) from the latest weekly roster
+ros_status = ros.sort_values("week").groupby("gsis_id").tail(1).set_index("gsis_id")["status"].to_dict()
+def avail(pid):
+    """returns ('out'|'doubt'|'q'|'ok', label)"""
+    rs = ros_status.get(pid)
+    if rs in ("RES", "CUT", "RET", "DEV", "EXE", "INA", "SUS"):
+        return "out", {"RES": "Injured reserve", "DEV": "Practice squad", "CUT": "Released", "RET": "Retired", "SUS": "Suspended"}.get(rs, "Inactive")
+    i_ = inj.get(pid)
+    if i_ and i_["status"]:
+        s_ = i_["status"].lower(); lab_ = i_["status"] + (f" ({i_['injury']})" if i_["injury"] else "")
+        if s_.startswith("out"): return "out", lab_
+        if s_.startswith("doubt"): return "doubt", lab_
+        if s_.startswith("quest"): return "q", lab_
+    return "ok", None
+
+# weather for outdoor games (Open-Meteo, free, no key). Retractable roofs are treated as covered in bad weather.
+STAD = {"ARI": (33.5276, -112.2626), "ATL": (33.7554, -84.4008), "BAL": (39.2780, -76.6227), "BUF": (42.7738, -78.7870),
+        "CAR": (35.2258, -80.8528), "CHI": (41.8623, -87.6167), "CIN": (39.0955, -84.5161), "CLE": (41.5061, -81.6995),
+        "DAL": (32.7473, -97.0945), "DEN": (39.7439, -105.0201), "DET": (42.3400, -83.0456), "GB": (44.5013, -88.0622),
+        "HOU": (29.6847, -95.4107), "IND": (39.7601, -86.1639), "JAX": (30.3239, -81.6373), "KC": (39.0489, -94.4839),
+        "LA": (33.9535, -118.3392), "LAC": (33.9535, -118.3392), "LV": (36.0909, -115.1833), "MIA": (25.9580, -80.2389),
+        "MIN": (44.9737, -93.2575), "NE": (42.0909, -71.2643), "NO": (29.9511, -90.0812), "NYG": (40.8135, -74.0745),
+        "NYJ": (40.8135, -74.0745), "PHI": (39.9008, -75.1675), "PIT": (40.4468, -80.0158), "SF": (37.4030, -121.9700),
+        "SEA": (47.5952, -122.3316), "TB": (27.9759, -82.5033), "TEN": (36.1665, -86.7713), "WAS": (38.9078, -76.8645)}
+COVERED = {"ARI", "ATL", "DAL", "DET", "HOU", "IND", "LA", "LAC", "LV", "MIN", "NO"}
+def get_weather(g_):
+    h_ = g_["home"]
+    if g_.get("roof") in ("dome", "closed") or (g_.get("roof") is None and h_ in COVERED and not g_.get("neutral")):
+        return {"indoor": True, "text": "Indoors (roof)"}
+    if g_.get("neutral") or h_ not in STAD: return {"indoor": None, "text": "Neutral site, weather not checked"}
+    try:
+        lat, lon = STAD[h_]
+        q = urllib.parse.urlencode({"latitude": lat, "longitude": lon, "hourly": "temperature_2m,precipitation,precipitation_probability,snowfall,wind_speed_10m,wind_gusts_10m",
+                                    "temperature_unit": "fahrenheit", "wind_speed_unit": "mph", "precipitation_unit": "inch",
+                                    "timezone": "America/New_York", "start_date": g_["day"], "end_date": g_["day"]})
+        with urllib.request.urlopen("https://api.open-meteo.com/v1/forecast?" + q, timeout=20) as resp: w = json.load(resp)["hourly"]
+        hr = int(str(g_["time"]).split(":")[0]); idx = [i for i, t in enumerate(w["time"]) if hr <= int(t[11:13]) <= hr + 3]
+        if not idx: return {"indoor": False, "text": "Forecast not available yet"}
+        avg = lambda k: float(np.mean([w[k][i] or 0 for i in idx])); mx = lambda k: float(max(w[k][i] or 0 for i in idx))
+        return {"indoor": False, "temp": round(avg("temperature_2m")), "wind": round(avg("wind_speed_10m")), "gust": round(mx("wind_gusts_10m")),
+                "rainPct": round(mx("precipitation_probability")), "precip": round(sum(w["precipitation"][i] or 0 for i in idx), 2),
+                "snow": round(sum(w["snowfall"][i] or 0 for i in idx), 1)}
+    except Exception as e:
+        print("weather failed", g_["away"], g_["home"], e); return {"indoor": None, "text": "Forecast unavailable"}
+def wx_effect(w):
+    """multipliers for passing / rushing stats, point change for the game total, and plain-English notes"""
+    if not w or not w.get("temp") and w.get("temp") != 0: return {"pass": 1.0, "rush": 1.0, "pts": 0.0, "notes": []}
+    pf, rf, pts, notes = 1.0, 1.0, 0.0, []
+    wind = max(w["wind"], w["gust"] * 0.6)
+    if wind >= 20: pf *= 0.86; pts -= 5; notes.append(f"Strong wind ({w['wind']} mph, gusts {w['gust']}) hurts passing and kicking")
+    elif wind >= 15: pf *= 0.92; pts -= 3; notes.append(f"Windy ({w['wind']} mph, gusts {w['gust']}) cuts into passing")
+    elif wind >= 12: pf *= 0.97; pts -= 1; notes.append(f"Breezy ({w['wind']} mph)")
+    if w["snow"] >= 0.3: pf *= 0.92; rf *= 1.03; pts -= 3; notes.append(f"Snow expected ({w['snow']} in), favors the run game")
+    elif w["precip"] >= 0.1 and w["rainPct"] >= 50: pf *= 0.94; rf *= 1.03; pts -= 2; notes.append(f"Rain likely ({w['rainPct']}%), sloppier passing")
+    if w["temp"] <= 20: pf *= 0.97; pts -= 1.5; notes.append(f"Very cold ({w['temp']}°F)")
+    return {"pass": pf, "rush": rf, "pts": pts, "notes": notes}
+weather = {}; wxe = {}
+for g_ in sched:
+    key = g_["away"] + "@" + g_["home"]; w = get_weather(g_); weather[key] = w; e_ = wx_effect(w)
+    g_["wx"] = w
+    for t_ in (g_["away"], g_["home"]):
+        if t_ not in wxe and opp.get(t_) in (g_["away"], g_["home"]): wxe[t_] = e_
+PASS_STATS = {"pyd", "ptd", "rec", "recyd", "rectd", "tgt", "int"}
+RUSH_STATS = {"ryd", "car", "rtd", "qbryd"}
+def wx_mult(team, stat):
+    e_ = wxe.get(team)
+    if not e_: return 1.0
+    return e_["pass"] if stat in PASS_STATS else e_["rush"] if stat in RUSH_STATS else (e_["pass"] + e_["rush"]) / 2
+
 # ---------------- prop picks for next week ----------------
 from math import erf, sqrt, exp
 Phi = lambda x: 0.5 * (1 + erf(x / sqrt(2)))
@@ -289,6 +379,8 @@ if next_week:
         g = g[g.team == tm_].sort_values("week")
         if len(g) < 3 or g.week.max() != team_last.get(tm_): continue  # needs 3+ games and played team's last game
         if pos == "QB" and g.attempts.mean() < 15: continue
+        av, avl = avail(pid)
+        if av in ("out", "doubt"): continue
         o = opp_of[tm_]
         for sk, (col, lab, ladder, poss) in PSTAT.items():
             if pos not in poss: continue
@@ -300,7 +392,7 @@ if next_week:
             except KeyError: oa = la = None
             fac = 1.0
             if oa is not None and la: fac = max(0.82, min(1.18, 1 + 0.5 * (oa / la - 1)))
-            proj = base * fac
+            proj = base * fac * wx_mult(tm_, sk)
             if sk == "anytd":
                 lam = proj; prob = 1 - exp(-lam); hits = int((v >= 1).sum()); T = 1
                 if prob < 0.5: continue
@@ -318,6 +410,8 @@ if next_week:
                 if not best: continue
             T, prob, hits = best
             prob = min(prob, 0.88)
+            if av == "q": prob -= 0.08
+            if prob < 0.6: continue
             rk_ = allow_rank(pos, col, o)
             reasons = []
             unit = lab if "TD" in lab else lab.lower()
@@ -344,8 +438,11 @@ if next_week:
                 if neg_notes: risk = neg_notes[0]
             if risk is None and rk_ and rk_ <= 8: risk = f"{o} is one of the stingier defenses vs {PL[pos]}"
             if risk is None and last3 < 0.8 * mean: risk = f"Trending down lately ({last3:.1f} over the last 3)"
+            e_ = wxe.get(tm_) or {}
+            if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + e_["notes"][0])
+            if av == "q": risk = f"Listed {avl}, may not play"
             props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
-                          "home": home_of[tm_], "week": gweek.get(tm_), "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
+                          "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None, "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
                           "prob": r(prob * 100, 0), "hits": hits, "n": n, "reasons": reasons, "risk": risk})
     # keep the best 2 props per player
     props.sort(key=lambda x: -x["prob"])
@@ -383,6 +480,8 @@ if next_week:
         if len(g) < 2 or g.week.max() != team_last.get(tm_): continue
         if pos == "QB" and g.attempts.mean() < 15: continue
         if pos != "QB" and (g.targets.mean() + g.carries.mean()) < 2.5: continue
+        av, avl = avail(pid)
+        if av in ("out", "doubt"): continue
         o = opp_of[tm_]; mu = mu_by.get(pid); edge = (mu or {}).get("edge") or 0
         zf = 1 + max(-0.12, min(0.12, edge / 400))  # strengths-vs-weaknesses tilt
         stats = {}
@@ -393,7 +492,7 @@ if next_week:
             try: fac = max(0.82, min(1.18, 1 + 0.5 * (allow.loc[(o, pos), col] / lg_allow.loc[pos, col] - 1)))
             except Exception: fac = 1.0
             f2 = fac * (zf if k not in ("car", "tgt", "int") else 1 + (zf - 1) * 0.4)
-            pj = base * max(0.75, min(1.25, f2))
+            pj = base * max(0.75, min(1.25, f2)) * wx_mult(tm_, k)
             sd = max(v.std(ddof=1) if len(v) > 1 else 0, 0.3 * max(base, 0.01))
             stats[k] = [r(pj, 1), r(max(0, pj - 0.67 * sd), 0 if pj > 5 else 1), r(pj + 0.67 * sd, 0 if pj > 5 else 1)]
         # strengths & weaknesses
@@ -418,7 +517,8 @@ if next_week:
             if P["tot"]["sk"] / max(P["gp"], 1) >= 3: wk.append(f"Sacked {P['tot']['sk'] / P['gp']:.1f} times a game")
         dw = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("+")]
         ds = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("−")]
-        projections[pid] = {"opp": o, "home": home_of[tm_], "week": gweek.get(tm_), "edge": edge, "stats": stats,
+        projections[pid] = {"opp": o, "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None,
+                            "wx": (wxe.get(tm_) or {}).get("notes", []), "edge": edge, "stats": stats,
                             "strengths": st[:4], "weaknesses": wk[:3], "oppWeak": dw[:4], "oppStrong": ds[:3],
                             "watch": watch.get(o, {}).get("run" if pos == "RB" else "rush" if pos == "QB" else "cov", [])}
 
@@ -453,6 +553,25 @@ if next_week and len(done):
         a, h = g_["away"], g_["home"]
         if a not in teams or h not in teams: continue
         pa_, ph_ = team_pts(a, h, False), team_pts(h, a, True)
+        e_ = wxe.get(h) or {"pts": 0, "notes": []}
+        pa_ += e_["pts"] / 2; ph_ += e_["pts"] / 2
+        inj_notes = []
+        # only count players who were playing recently (a long-term absence is already in the team's recent scoring)
+        recent_ = set(pw[pw.week >= pw.week.max() - 1].player_id)
+        for t_, side in ((a, "a"), (h, "h")):
+            tp_ = [p for p in players if p["team"] == t_]
+            qbs_ = sorted([p for p in tp_ if p["grp"] == "QB"], key=lambda p: -p["tot"]["att"])
+            qbs_ = [p for p in qbs_ if p["id"] in recent_][:1]
+            if qbs_ and avail(qbs_[0]["id"])[0] in ("out", "doubt"):
+                if side == "a": pa_ -= 3.5
+                else: ph_ -= 3.5
+                inj_notes.append(f"{t_} starting QB {qbs_[0]['name']} is {avail(qbs_[0]['id'])[1]}, which lowers {t_}'s scoring")
+            key_ = sorted([p for p in tp_ if p["grp"] in ("RB", "WR", "TE")], key=lambda p: -(p["tot"]["ryd"] + p["tot"]["recyd"]))[:4]
+            outs_ = [p["name"] for p in key_ if p["id"] in recent_ and avail(p["id"])[0] in ("out", "doubt")]
+            if outs_:
+                if side == "a": pa_ -= 1.0 * len(outs_)
+                else: ph_ -= 1.0 * len(outs_)
+                inj_notes.append(f"{t_} missing: " + ", ".join(outs_))
         tot = pa_ + ph_; line = round(tot * 2) / 2
         over_l = np.floor(tot - 5) + 0.5; under_l = np.ceil(tot + 5) - 0.5
         p_over = 1 - Phi((over_l - tot) / SD); p_under = Phi((under_l - tot) / SD)
@@ -467,14 +586,20 @@ if next_week and len(done):
         elif pace_ < lg_pace * 0.97: rs.append(f"Slow pace: {pace_:.0f} plays per team per game (league {lg_pace:.0f})")
         if A["def_rk"] <= 8 and H["def_rk"] <= 8: rs.append("Two top-8 defenses, which leans under")
         if A["off_rk"] <= 8 and H["off_rk"] <= 8: rs.append("Two top-8 offenses, which leans over")
-        totals.append({"away": a, "home": h, "week": g_.get("week"), "day": g_["day"], "awayPts": r(pa_), "homePts": r(ph_),
+        rs = inj_notes + [("Weather: " + n_) for n_ in e_["notes"]] + rs
+        totals.append({"away": a, "home": h, "week": g_.get("week"), "day": g_["day"], "time": g_["time"], "weekday": g_.get("weekday"), "wx": g_.get("wx"), "awayPts": r(pa_), "homePts": r(ph_),
                        "total": r(tot), "line": line, "spread": r(ph_ - pa_), "range": [int(round(tot - 0.67 * SD)), int(round(tot + 0.67 * SD))],
                        "over": {"line": float(over_l), "prob": r(p_over * 100, 0)}, "under": {"line": float(under_l), "prob": r(p_under * 100, 0)},
                        "reasons": rs})
 
+injury_map = {}
+for p in players:
+    a_, l_ = avail(p["id"])
+    if a_ != "ok" and p["team"] in opp_of: injury_map[p["id"]] = {"s": a_, "l": l_, "pr": (inj.get(p["id"]) or {}).get("practice")}
+
 out = {"season": SEASON, "lastWeek": last_week, "nextWeek": next_week,
        "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals,
+       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map,
        "lg": {c: {k: r(v, 3) for k, v in d.items()} for c, d in lg.items()}}
 js = json.dumps(out, separators=(",", ":"), allow_nan=False, default=str)
 with open(os.path.join(OUT, "data.json"), "w") as f: f.write(js)
