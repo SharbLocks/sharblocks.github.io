@@ -409,189 +409,8 @@ def inj_mult(team, opp_, pos, stat):
         m *= 1.04; notes.append(f"{opp_} missing top cover man: {', '.join(cov_out[opp_])}")
     return m, notes
 
-# ---------------- prop picks for next week ----------------
 from math import erf, sqrt, exp
 Phi = lambda x: 0.5 * (1 + erf(x / sqrt(2)))
-pw["anytd"] = pw.rushing_tds + pw.receiving_tds
-PSTAT = {  # stat: (column, label, ladder, positions)
-    "pyd": ("passing_yards", "Pass Yds", [200, 225, 250, 275, 300], ["QB"]),
-    "ptd": ("passing_tds", "Pass TDs", [1, 2, 3], ["QB"]),
-    "qbryd": ("rushing_yards", "Rush Yds", [20, 25, 30, 40, 50], ["QB"]),
-    "ryd": ("rushing_yards", "Rush Yds", [40, 50, 60, 70, 80, 90, 100], ["RB"]),
-    "car": ("carries", "Carries", [12, 14, 16, 18, 20], ["RB"]),
-    "rec": ("receptions", "Receptions", [3, 4, 5, 6, 7, 8], ["RB", "WR", "TE"]),
-    "recyd": ("receiving_yards", "Rec Yds", [30, 40, 50, 60, 70, 80, 90, 100], ["RB", "WR", "TE"]),
-    "anytd": ("anytd", "Anytime TD", [1], ["RB", "WR", "TE"]),
-}
-# what each defense allows per game to each position group
-allow = pw.groupby(["opponent_team", "position_group", "week"])[["passing_yards", "passing_tds", "rushing_yards", "carries",
-        "receptions", "receiving_yards", "anytd"]].sum().groupby(["opponent_team", "position_group"]).mean()
-lg_allow = allow.groupby("position_group").mean()
-def allow_rank(pos, col, team):
-    try: s_ = allow.xs(pos, level="position_group")[col].sort_values()
-    except KeyError: return None
-    return int(list(s_.index).index(team)) + 1 if team in s_.index else None
-team_last = pw.groupby("team").week.max().to_dict()
-props = []
-if next_week:
-    opp_of = {}; home_of = {}
-    for g_ in sched:
-        for a_, b_, h_ in ((g_["home"], g_["away"], True), (g_["away"], g_["home"], False)):
-            if a_ not in opp_of: opp_of[a_] = b_; home_of[a_] = h_
-    mu_by = {m["id"]: m for m in matchups}
-    PL = {"QB": "QBs", "RB": "RBs", "WR": "WRs", "TE": "TEs"}
-    for pid, g in pw.groupby("player_id"):
-        L = latest.loc[pid]; pos = L.position_group; tm_ = L.team
-        if pos not in ("QB", "RB", "WR", "TE") or tm_ not in opp_of: continue
-        g = g[g.team == tm_].sort_values("week")
-        if len(g) < 3 or g.week.max() != team_last.get(tm_): continue  # needs 3+ games and played team's last game
-        if pos == "QB" and g.attempts.mean() < 15: continue
-        av, avl = avail(pid)
-        if av in ("out", "doubt"): continue
-        o = opp_of[tm_]
-        for sk, (col, lab, ladder, poss) in PSTAT.items():
-            if pos not in poss: continue
-            v = g[col].astype(float).values; n = len(v)
-            mean = v.mean(); last3 = v[-3:].mean()
-            if mean <= 0: continue
-            base = 0.6 * mean + 0.4 * last3
-            try: oa = allow.loc[(o, pos), col]; la = lg_allow.loc[pos, col]
-            except KeyError: oa = la = None
-            fac = 1.0
-            if oa is not None and la: fac = max(0.82, min(1.18, 1 + 0.5 * (oa / la - 1)))
-            im_, inotes = inj_mult(tm_, o, pos, sk if sk != "qbryd" else "ryd")
-            proj = base * fac * wx_mult(tm_, sk) * im_
-            if sk == "anytd":
-                lam = proj; prob = 1 - exp(-lam); hits = int((v >= 1).sum()); T = 1
-                if prob < 0.5: continue
-                best = (T, prob, hits)
-            else:
-                sd = max(v.std(ddof=1) if n > 1 else 0, 0.3 * mean, 1.0)
-                best = None
-                for T in ladder:
-                    if T < 0.7 * proj: continue  # skip trivial lines
-                    pn = 1 - Phi((T - 0.5 - proj) / sd)
-                    hits = int((v >= T).sum()); pe = (hits + 1) / (n + 2)
-                    prob = 0.6 * pn + 0.4 * pe
-                    prob = 0.5 + (prob - 0.5) * min(1.0, n / 6)
-                    if prob >= 0.64: best = (T, prob, hits)
-                if not best: continue
-            T, prob, hits = best
-            prob = min(prob, 0.88)
-            if av == "q": prob -= 0.08
-            if prob < 0.6: continue
-            rk_ = allow_rank(pos, col, o)
-            reasons = []
-            unit = lab if "TD" in lab else lab.lower()
-            if sk == "anytd":
-                reasons.append(f"{int(v.sum())} total TDs in {n} games ({hits} of {n} games with a TD)")
-            else:
-                reasons.append(f"Averaging {mean:.1f} {unit}/game (last 3: {last3:.1f})")
-                reasons.append(f"Hit {T}+ in {hits} of {n} games")
-            if sk == "ryd": reasons.append(f"Getting {g.carries.mean():.1f} carries/game")
-            if sk in ("rec", "recyd"):
-                ts = g.target_share.dropna().mean() if "target_share" in g else None
-                reasons.append(f"{g.targets.mean():.1f} targets/game" + (f" ({ts*100:.0f}% target share)" if ts and ts == ts else ""))
-            if oa is not None and rk_:
-                worst = rk_ >= 22; best_ = rk_ <= 10
-                reasons.append(f"{o} allows {oa:.1f} {unit}/game to {PL[pos]} (#{rk_} of 32{', a weak spot' if worst else ', a tough spot' if best_ else ''})")
-            T_o = teams.get(tm_, {}); T_d = teams.get(o, {})
-            if sk in ("ryd", "car", "qbryd") and T_d.get("rushDef_rk"): reasons.append(f"{o} run defense ranks #{T_d['rushDef_rk']}; {tm_} run offense ranks #{T_o.get('rushOff_rk')}")
-            if sk in ("pyd", "ptd", "rec", "recyd") and T_d.get("passDef_rk"): reasons.append(f"{o} pass defense ranks #{T_d['passDef_rk']}; {tm_} pass offense ranks #{T_o.get('passOff_rk')}")
-            mu = mu_by.get(pid); risk = None
-            if mu:
-                pos_notes = [x[2:] for x in mu["notes"] if x.startswith("+")]
-                neg_notes = [x[2:] for x in mu["notes"] if x.startswith("−")]
-                if pos_notes: reasons.append(pos_notes[0])
-                if neg_notes: risk = neg_notes[0]
-            if risk is None and rk_ and rk_ <= 8: risk = f"{o} is one of the stingier defenses vs {PL[pos]}"
-            if risk is None and last3 < 0.8 * mean: risk = f"Trending down lately ({last3:.1f} over the last 3)"
-            e_ = wxe.get(tm_) or {}
-            if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + "; ".join(e_["notes"]))
-            reasons.extend("Injuries: " + n_ for n_ in inotes)
-            if av == "q": risk = f"Listed {avl}, may not play"
-            props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
-                          "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None, "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
-                          "prob": r(prob * 100, 0), "hits": hits, "n": n, "reasons": reasons, "risk": risk})
-    # keep the best 2 props per player
-    props.sort(key=lambda x: -x["prob"])
-    seen = {}; kept = []
-    for p_ in props:
-        c_ = seen.get(p_["id"], 0)
-        if c_ < 2: kept.append(p_); seen[p_["id"]] = c_ + 1
-    props = kept
-
-# ---------------- full projections for next week ----------------
-projections = {}
-if next_week:
-    PCOLS = {"QB": [("pyd","passing_yards"),("ptd","passing_tds"),("int","passing_interceptions"),("car","carries"),("ryd","rushing_yards")],
-             "RB": [("car","carries"),("ryd","rushing_yards"),("rtd","rushing_tds"),("tgt","targets"),("rec","receptions"),("recyd","receiving_yards")],
-             "WR": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds"),("ryd","rushing_yards")],
-             "TE": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds")]}
-    pinfo = {p["id"]: p for p in players}
-    # defenders to watch on each team
-    watch = {}
-    for t in TEAMS:
-        roster_ = [p for p in players if p["team"] == t]
-        dbs = sorted([p for p in roster_ if p["grp"] == "DB"], key=lambda p: -(p["tot"]["dint"] * 3 + p["tot"]["pd"]))[:3]
-        rush_ = sorted([p for p in roster_ if p["grp"] in ("DL", "LB")], key=lambda p: -(p["tot"]["sacks"] * 3 + p["tot"]["qbh"]))[:2]
-        tack = sorted([p for p in roster_ if p["grp"] in ("LB", "DL")], key=lambda p: -(p["tot"]["tfl"] * 3 + p["tot"]["tkl"] + p["tot"]["ast"] * 0.5))[:2]
-        fm = lambda p, kind: {"id": p["id"], "name": p["name"], "pos": p["pos"],
-            "line": (f"{int(p['tot']['dint'])} INT · {int(p['tot']['pd'])} PD" if kind == "cov" else
-                     f"{p['tot']['sacks']:g} sacks · {int(p['tot']['qbh'])} QB hits" if kind == "rush" else
-                     f"{int(p['tot']['tkl'] + p['tot']['ast'])} tkl · {int(p['tot']['tfl'])} TFL")}
-        watch[t] = {"cov": [fm(p, "cov") for p in dbs], "rush": [fm(p, "rush") for p in rush_], "run": [fm(p, "run") for p in tack]}
-    mu_by = {m["id"]: m for m in matchups}
-    for pid, g in pw.groupby("player_id"):
-        L = latest.loc[pid]; pos = L.position_group; tm_ = L.team
-        if pos not in PCOLS or tm_ not in opp_of: continue
-        g = g[g.team == tm_].sort_values("week")
-        if len(g) < 2 or g.week.max() != team_last.get(tm_): continue
-        if pos == "QB" and g.attempts.mean() < 15: continue
-        if pos != "QB" and (g.targets.mean() + g.carries.mean()) < 2.5: continue
-        av, avl = avail(pid)
-        if av in ("out", "doubt"): continue
-        o = opp_of[tm_]; mu = mu_by.get(pid); edge = (mu or {}).get("edge") or 0
-        zf = 1 + max(-0.12, min(0.12, edge / 400))  # strengths-vs-weaknesses tilt
-        stats = {}
-        for k, col in PCOLS[pos]:
-            v = g[col].astype(float).values
-            base = 0.6 * v.mean() + 0.4 * v[-3:].mean()
-            if base < 0.05 and k in ("ryd", "car"): continue
-            try: fac = max(0.82, min(1.18, 1 + 0.5 * (allow.loc[(o, pos), col] / lg_allow.loc[pos, col] - 1)))
-            except Exception: fac = 1.0
-            f2 = fac * (zf if k not in ("car", "tgt", "int") else 1 + (zf - 1) * 0.4)
-            pj = base * max(0.75, min(1.25, f2)) * wx_mult(tm_, k) * inj_mult(tm_, o, pos, k)[0]
-            sd = max(v.std(ddof=1) if len(v) > 1 else 0, 0.3 * max(base, 0.01))
-            stats[k] = [r(pj, 1), r(max(0, pj - 0.67 * sd), 0 if pj > 5 else 1), r(pj + 0.67 * sd, 0 if pj > 5 else 1)]
-        # strengths & weaknesses
-        P = pinfo.get(pid, {}); st = []; wk = []
-        R = P.get("recv"); RU = P.get("rush"); Q = P.get("qb")
-        if R and pos != "QB" and R["n"] >= 15:
-            if (R["depth"].get("deep") or 0) >= 25: st.append(f"Deep threat: {int(R['depth']['deep'])}% of targets 20+ yards")
-            if (R["depth"].get("short") or 0) >= 60: st.append(f"Short-area target: {int(R['depth']['short'])}% of targets under 10 yards")
-            if (R.get("yac") or 0) >= 5.5: st.append(f"Yards after catch: {R['yac']} per catch")
-            if (R.get("catch") or 0) >= 75: st.append(f"Sure hands: {int(R['catch'])}% catch rate")
-            if (R.get("catch") or 100) < 58: wk.append(f"Low catch rate: {int(R['catch'])}%")
-        if RU and pos in ("RB", "QB") and RU["n"] >= 20:
-            z = max(RU["zone"], key=lambda k_: RU["zone"][k_] or 0)
-            st.append(f"Runs mostly {({'inside':'inside','tackle':'off tackle','outside':'outside'})[z]} ({int(RU['zone'][z])}%)")
-            if (RU.get("explosive") or 0) >= 14: st.append(f"Big-play runner: {int(RU['explosive'])}% of runs go 10+")
-            if (RU.get("stuff") or 0) >= 22: wk.append(f"Gets stuffed on {int(RU['stuff'])}% of runs")
-        if Q:
-            dz = Q["depth"]
-            if (dz.get("deep", {}).get("pct") or 0) >= 13: st.append(f"Throws deep {int(dz['deep']['pct'])}% of the time ({int(dz['deep'].get('cmp') or 0)}% complete)")
-            if (dz.get("deep", {}).get("cmp") or 100) < 30: wk.append(f"Struggles deep: {int(dz['deep']['cmp'])}% complete on 20+ yd throws")
-            if P["tot"]["int"] / max(P["gp"], 1) >= 1: wk.append(f"Turnover prone: {int(P['tot']['int'])} INTs")
-            if P["tot"]["sk"] / max(P["gp"], 1) >= 3: wk.append(f"Sacked {P['tot']['sk'] / P['gp']:.1f} times a game")
-        dw = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("+")]
-        ds = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("−")]
-        projections[pid] = {"opp": o, "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None,
-                            "wx": (wxe.get(tm_) or {}).get("notes", []),
-                            "injn": sorted(set(n_ for k_ in ("tgt", "car") for n_ in inj_mult(tm_, o, pos, k_)[1])), "edge": edge, "stats": stats,
-                            "strengths": st[:4], "weaknesses": wk[:3], "oppWeak": dw[:4], "oppStrong": ds[:3],
-                            "watch": watch.get(o, {}).get("run" if pos == "RB" else "rush" if pos == "QB" else "cov", [])}
-
 # ---------------- game totals ----------------
 totals = []
 if next_week and len(done):
@@ -662,6 +481,293 @@ if next_week and len(done):
                        "over": {"line": float(over_l), "prob": r(p_over * 100, 0)}, "under": {"line": float(under_l), "prob": r(p_under * 100, 0)},
                        "reasons": rs})
 
+
+# ---------------- game script (projected spread & team points) ----------------
+team_spread = {}; team_pts_proj = {}
+for t_ in totals:
+    team_spread.setdefault(t_["away"], t_["awayPts"] - t_["homePts"]); team_spread.setdefault(t_["home"], t_["homePts"] - t_["awayPts"])
+    team_pts_proj.setdefault(t_["away"], t_["awayPts"]); team_pts_proj.setdefault(t_["home"], t_["homePts"])
+PASSV = {"pyd", "ptd", "rec", "recyd", "rectd", "tgt", "int"}; RUSHV = {"ryd", "car", "rtd", "qbryd"}; TDS = {"ptd", "rtd", "rectd", "anytd"}
+def gs_mult(team, stat):
+    sp = max(-14.0, min(14.0, team_spread.get(team, 0.0))); m = 1.0; notes = []
+    if stat in RUSHV: m *= 1 + 0.006 * sp
+    elif stat in PASSV: m *= 1 - 0.003 * sp if sp > 0 else 1 + 0.005 * -sp
+    if stat in TDS and team in form and form[team]["pf_s"] > 0:
+        m *= 1 + 0.5 * (team_pts_proj.get(team, form[team]["pf_s"]) / form[team]["pf_s"] - 1)
+    if sp >= 6 and stat in (RUSHV | PASSV) - TDS: notes.append(f"Game script: {team} favored by {sp:.0f}, expect more running late")
+    elif sp <= -6 and stat in (RUSHV | PASSV) - TDS: notes.append(f"Game script: {team} underdog by {-sp:.0f}, expect more passing to catch up")
+    return m, notes
+
+# ---------------- snap counts (role growing or shrinking) ----------------
+snap = {}
+try:
+    sp_ = os.path.join(RAW, f"snap_counts_{SEASON}.parquet")
+    urllib.request.urlretrieve(f"{B}/snap_counts/snap_counts_{SEASON}.parquet", sp_)
+    sc = pd.read_parquet(sp_); sc = sc[sc.game_type == "REG"]
+    pfr2gsis = ros.dropna(subset=["pfr_id"]).drop_duplicates("pfr_id").set_index("pfr_id")["gsis_id"].to_dict()
+    sc["gsis"] = sc.pfr_player_id.map(pfr2gsis)
+    for gid_, g in sc[sc.gsis.notna() & (sc.offense_snaps > 0)].groupby("gsis"):
+        g = g.sort_values("week"); v = g.offense_pct.astype(float).values
+        snap[gid_] = {"season": float(v.mean()), "last3": float(v[-3:].mean()), "wk": [[int(w), round(float(x) * 100)] for w, x in zip(g.week, v)]}
+except Exception as e: print("snap counts unavailable:", e)
+VOL = {"rec", "recyd", "rectd", "tgt", "ryd", "car", "rtd", "anytd", "qbryd"}
+def snap_mult(pid, stat):
+    S_ = snap.get(pid)
+    if not S_ or stat not in VOL or S_["season"] < 0.05 or len(S_["wk"]) < 4: return 1.0, []
+    d = S_["last3"] - S_["season"]
+    if abs(d) < 0.08: return 1.0, []
+    m = max(0.85, min(1.2, (S_["last3"] / S_["season"]) ** 0.6))
+    word = "rising" if d > 0 else "falling"
+    return m, [f"Snap share {word}: {S_['last3']*100:.0f}% last 3 games vs {S_['season']*100:.0f}% on the season"]
+for p in players:
+    if p["id"] in snap: p["snap"] = {"s": round(snap[p["id"]]["season"] * 100), "l3": round(snap[p["id"]]["last3"] * 100), "wk": snap[p["id"]]["wk"]}
+
+# ---------------- prop picks for next week ----------------
+pw["anytd"] = pw.rushing_tds + pw.receiving_tds
+PSTAT = {  # stat: (column, label, ladder, positions)
+    "pyd": ("passing_yards", "Pass Yds", [200, 225, 250, 275, 300], ["QB"]),
+    "ptd": ("passing_tds", "Pass TDs", [1, 2, 3], ["QB"]),
+    "qbryd": ("rushing_yards", "Rush Yds", [20, 25, 30, 40, 50], ["QB"]),
+    "ryd": ("rushing_yards", "Rush Yds", [40, 50, 60, 70, 80, 90, 100], ["RB"]),
+    "car": ("carries", "Carries", [12, 14, 16, 18, 20], ["RB"]),
+    "rec": ("receptions", "Receptions", [3, 4, 5, 6, 7, 8], ["RB", "WR", "TE"]),
+    "recyd": ("receiving_yards", "Rec Yds", [30, 40, 50, 60, 70, 80, 90, 100], ["RB", "WR", "TE"]),
+    "anytd": ("anytd", "Anytime TD", [1], ["RB", "WR", "TE"]),
+}
+# what each defense allows per game to each position group
+allow = pw.groupby(["opponent_team", "position_group", "week"])[["passing_yards", "passing_tds", "rushing_yards", "carries",
+        "receptions", "receiving_yards", "anytd"]].sum().groupby(["opponent_team", "position_group"]).mean()
+lg_allow = allow.groupby("position_group").mean()
+def allow_rank(pos, col, team):
+    try: s_ = allow.xs(pos, level="position_group")[col].sort_values()
+    except KeyError: return None
+    return int(list(s_.index).index(team)) + 1 if team in s_.index else None
+team_last = pw.groupby("team").week.max().to_dict()
+props = []
+if next_week:
+    opp_of = {}; home_of = {}
+    for g_ in sched:
+        for a_, b_, h_ in ((g_["home"], g_["away"], True), (g_["away"], g_["home"], False)):
+            if a_ not in opp_of: opp_of[a_] = b_; home_of[a_] = h_
+    mu_by = {m["id"]: m for m in matchups}
+    PL = {"QB": "QBs", "RB": "RBs", "WR": "WRs", "TE": "TEs"}
+    for pid, g in pw.groupby("player_id"):
+        L = latest.loc[pid]; pos = L.position_group; tm_ = L.team
+        if pos not in ("QB", "RB", "WR", "TE") or tm_ not in opp_of: continue
+        g = g[g.team == tm_].sort_values("week")
+        if len(g) < 3 or g.week.max() != team_last.get(tm_): continue  # needs 3+ games and played team's last game
+        if pos == "QB" and g.attempts.mean() < 15: continue
+        av, avl = avail(pid)
+        if av in ("out", "doubt"): continue
+        o = opp_of[tm_]
+        for sk, (col, lab, ladder, poss) in PSTAT.items():
+            if pos not in poss: continue
+            v = g[col].astype(float).values; n = len(v)
+            mean = v.mean(); last3 = v[-3:].mean()
+            if mean <= 0: continue
+            base = 0.6 * mean + 0.4 * last3
+            try: oa = allow.loc[(o, pos), col]; la = lg_allow.loc[pos, col]
+            except KeyError: oa = la = None
+            fac = 1.0
+            if oa is not None and la: fac = max(0.82, min(1.18, 1 + 0.5 * (oa / la - 1)))
+            im_, inotes = inj_mult(tm_, o, pos, sk if sk != "qbryd" else "ryd")
+            gm_, gnotes = gs_mult(tm_, sk); sm_, snotes = snap_mult(pid, sk)
+            proj = base * fac * wx_mult(tm_, sk) * im_ * gm_ * sm_
+            if sk == "anytd":
+                lam = proj; prob = 1 - exp(-lam); hits = int((v >= 1).sum()); T = 1
+                if prob < 0.5: continue
+                best = (T, prob, hits)
+            else:
+                sd = max(v.std(ddof=1) if n > 1 else 0, 0.3 * mean, 1.0)
+                best = None
+                for T in ladder:
+                    if T < 0.7 * proj: continue  # skip trivial lines
+                    pn = 1 - Phi((T - 0.5 - proj) / sd)
+                    hits = int((v >= T).sum()); pe = (hits + 1) / (n + 2)
+                    prob = 0.6 * pn + 0.4 * pe
+                    prob = 0.5 + (prob - 0.5) * min(1.0, n / 6)
+                    if prob >= 0.64: best = (T, prob, hits)
+                if not best: continue
+            T, prob, hits = best
+            prob = min(prob, 0.88)
+            if av == "q": prob -= 0.08
+            if prob < 0.6: continue
+            rk_ = allow_rank(pos, col, o)
+            reasons = []
+            unit = lab if "TD" in lab else lab.lower()
+            if sk == "anytd":
+                reasons.append(f"{int(v.sum())} total TDs in {n} games ({hits} of {n} games with a TD)")
+            else:
+                reasons.append(f"Averaging {mean:.1f} {unit}/game (last 3: {last3:.1f})")
+                reasons.append(f"Hit {T}+ in {hits} of {n} games")
+            if sk == "ryd": reasons.append(f"Getting {g.carries.mean():.1f} carries/game")
+            if sk in ("rec", "recyd"):
+                ts = g.target_share.dropna().mean() if "target_share" in g else None
+                reasons.append(f"{g.targets.mean():.1f} targets/game" + (f" ({ts*100:.0f}% target share)" if ts and ts == ts else ""))
+            if oa is not None and rk_:
+                worst = rk_ >= 22; best_ = rk_ <= 10
+                reasons.append(f"{o} allows {oa:.1f} {unit}/game to {PL[pos]} (#{rk_} of 32{', a weak spot' if worst else ', a tough spot' if best_ else ''})")
+            T_o = teams.get(tm_, {}); T_d = teams.get(o, {})
+            if sk in ("ryd", "car", "qbryd") and T_d.get("rushDef_rk"): reasons.append(f"{o} run defense ranks #{T_d['rushDef_rk']}; {tm_} run offense ranks #{T_o.get('rushOff_rk')}")
+            if sk in ("pyd", "ptd", "rec", "recyd") and T_d.get("passDef_rk"): reasons.append(f"{o} pass defense ranks #{T_d['passDef_rk']}; {tm_} pass offense ranks #{T_o.get('passOff_rk')}")
+            mu = mu_by.get(pid); risk = None
+            if mu:
+                pos_notes = [x[2:] for x in mu["notes"] if x.startswith("+")]
+                neg_notes = [x[2:] for x in mu["notes"] if x.startswith("−")]
+                if pos_notes: reasons.append(pos_notes[0])
+                if neg_notes: risk = neg_notes[0]
+            if risk is None and rk_ and rk_ <= 8: risk = f"{o} is one of the stingier defenses vs {PL[pos]}"
+            if risk is None and last3 < 0.8 * mean: risk = f"Trending down lately ({last3:.1f} over the last 3)"
+            e_ = wxe.get(tm_) or {}
+            if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + "; ".join(e_["notes"]))
+            reasons.extend("Injuries: " + n_ for n_ in inotes)
+            reasons.extend(snotes + gnotes)
+            if av == "q": risk = f"Listed {avl}, may not play"
+            props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
+                          "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None, "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
+                          "prob": r(prob * 100, 0), "hits": hits, "n": n, "reasons": reasons, "risk": risk})
+    # keep the best 2 props per player
+    props.sort(key=lambda x: -x["prob"])
+    seen = {}; kept = []
+    for p_ in props:
+        c_ = seen.get(p_["id"], 0)
+        if c_ < 2: kept.append(p_); seen[p_["id"]] = c_ + 1
+    props = kept
+
+# ---------------- full projections for next week ----------------
+projections = {}
+if next_week:
+    PCOLS = {"QB": [("pyd","passing_yards"),("ptd","passing_tds"),("int","passing_interceptions"),("car","carries"),("ryd","rushing_yards")],
+             "RB": [("car","carries"),("ryd","rushing_yards"),("rtd","rushing_tds"),("tgt","targets"),("rec","receptions"),("recyd","receiving_yards")],
+             "WR": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds"),("ryd","rushing_yards")],
+             "TE": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds")]}
+    pinfo = {p["id"]: p for p in players}
+    # defenders to watch on each team
+    watch = {}
+    for t in TEAMS:
+        roster_ = [p for p in players if p["team"] == t]
+        dbs = sorted([p for p in roster_ if p["grp"] == "DB"], key=lambda p: -(p["tot"]["dint"] * 3 + p["tot"]["pd"]))[:3]
+        rush_ = sorted([p for p in roster_ if p["grp"] in ("DL", "LB")], key=lambda p: -(p["tot"]["sacks"] * 3 + p["tot"]["qbh"]))[:2]
+        tack = sorted([p for p in roster_ if p["grp"] in ("LB", "DL")], key=lambda p: -(p["tot"]["tfl"] * 3 + p["tot"]["tkl"] + p["tot"]["ast"] * 0.5))[:2]
+        fm = lambda p, kind: {"id": p["id"], "name": p["name"], "pos": p["pos"],
+            "line": (f"{int(p['tot']['dint'])} INT · {int(p['tot']['pd'])} PD" if kind == "cov" else
+                     f"{p['tot']['sacks']:g} sacks · {int(p['tot']['qbh'])} QB hits" if kind == "rush" else
+                     f"{int(p['tot']['tkl'] + p['tot']['ast'])} tkl · {int(p['tot']['tfl'])} TFL")}
+        watch[t] = {"cov": [fm(p, "cov") for p in dbs], "rush": [fm(p, "rush") for p in rush_], "run": [fm(p, "run") for p in tack]}
+    mu_by = {m["id"]: m for m in matchups}
+    for pid, g in pw.groupby("player_id"):
+        L = latest.loc[pid]; pos = L.position_group; tm_ = L.team
+        if pos not in PCOLS or tm_ not in opp_of: continue
+        g = g[g.team == tm_].sort_values("week")
+        if len(g) < 2 or g.week.max() != team_last.get(tm_): continue
+        if pos == "QB" and g.attempts.mean() < 15: continue
+        if pos != "QB" and (g.targets.mean() + g.carries.mean()) < 2.5: continue
+        av, avl = avail(pid)
+        if av in ("out", "doubt"): continue
+        o = opp_of[tm_]; mu = mu_by.get(pid); edge = (mu or {}).get("edge") or 0
+        zf = 1 + max(-0.12, min(0.12, edge / 400))  # strengths-vs-weaknesses tilt
+        stats = {}
+        for k, col in PCOLS[pos]:
+            v = g[col].astype(float).values
+            base = 0.6 * v.mean() + 0.4 * v[-3:].mean()
+            if base < 0.05 and k in ("ryd", "car"): continue
+            try: fac = max(0.82, min(1.18, 1 + 0.5 * (allow.loc[(o, pos), col] / lg_allow.loc[pos, col] - 1)))
+            except Exception: fac = 1.0
+            f2 = fac * (zf if k not in ("car", "tgt", "int") else 1 + (zf - 1) * 0.4)
+            pj = base * max(0.75, min(1.25, f2)) * wx_mult(tm_, k) * inj_mult(tm_, o, pos, k)[0] * gs_mult(tm_, k)[0] * snap_mult(pid, k)[0]
+            sd = max(v.std(ddof=1) if len(v) > 1 else 0, 0.3 * max(base, 0.01))
+            stats[k] = [r(pj, 1), r(max(0, pj - 0.67 * sd), 0 if pj > 5 else 1), r(pj + 0.67 * sd, 0 if pj > 5 else 1)]
+        # strengths & weaknesses
+        P = pinfo.get(pid, {}); st = []; wk = []
+        R = P.get("recv"); RU = P.get("rush"); Q = P.get("qb")
+        if R and pos != "QB" and R["n"] >= 15:
+            if (R["depth"].get("deep") or 0) >= 25: st.append(f"Deep threat: {int(R['depth']['deep'])}% of targets 20+ yards")
+            if (R["depth"].get("short") or 0) >= 60: st.append(f"Short-area target: {int(R['depth']['short'])}% of targets under 10 yards")
+            if (R.get("yac") or 0) >= 5.5: st.append(f"Yards after catch: {R['yac']} per catch")
+            if (R.get("catch") or 0) >= 75: st.append(f"Sure hands: {int(R['catch'])}% catch rate")
+            if (R.get("catch") or 100) < 58: wk.append(f"Low catch rate: {int(R['catch'])}%")
+        if RU and pos in ("RB", "QB") and RU["n"] >= 20:
+            z = max(RU["zone"], key=lambda k_: RU["zone"][k_] or 0)
+            st.append(f"Runs mostly {({'inside':'inside','tackle':'off tackle','outside':'outside'})[z]} ({int(RU['zone'][z])}%)")
+            if (RU.get("explosive") or 0) >= 14: st.append(f"Big-play runner: {int(RU['explosive'])}% of runs go 10+")
+            if (RU.get("stuff") or 0) >= 22: wk.append(f"Gets stuffed on {int(RU['stuff'])}% of runs")
+        if Q:
+            dz = Q["depth"]
+            if (dz.get("deep", {}).get("pct") or 0) >= 13: st.append(f"Throws deep {int(dz['deep']['pct'])}% of the time ({int(dz['deep'].get('cmp') or 0)}% complete)")
+            if (dz.get("deep", {}).get("cmp") or 100) < 30: wk.append(f"Struggles deep: {int(dz['deep']['cmp'])}% complete on 20+ yd throws")
+            if P["tot"]["int"] / max(P["gp"], 1) >= 1: wk.append(f"Turnover prone: {int(P['tot']['int'])} INTs")
+            if P["tot"]["sk"] / max(P["gp"], 1) >= 3: wk.append(f"Sacked {P['tot']['sk'] / P['gp']:.1f} times a game")
+        dw = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("+")]
+        ds = [n[2:] for n in (mu or {}).get("notes", []) if n.startswith("−")]
+        projections[pid] = {"opp": o, "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None,
+                            "wx": (wxe.get(tm_) or {}).get("notes", []),
+                            "injn": sorted(set(n_ for k_ in ("tgt", "car") for n_ in inj_mult(tm_, o, pos, k_)[1])),
+                            "role": sorted(set(n_ for k_ in ("rec", "ryd", "pyd") for n_ in snap_mult(pid, k_)[1] + gs_mult(tm_, k_)[1])), "edge": edge, "stats": stats,
+                            "strengths": st[:4], "weaknesses": wk[:3], "oppWeak": dw[:4], "oppStrong": ds[:3],
+                            "watch": watch.get(o, {}).get("run" if pos == "RB" else "rush" if pos == "QB" else "cov", [])}
+
+# ---------------- track record: log picks before kickoff, grade them after ----------------
+try:
+    from zoneinfo import ZoneInfo; ET = ZoneInfo("America/New_York")
+except Exception: ET = datetime.timezone(datetime.timedelta(hours=-5))
+now_et = datetime.datetime.now(ET)
+HIST = os.path.join(OUT, "history"); os.makedirs(HIST, exist_ok=True)
+logp = os.path.join(HIST, f"picks_log_{SEASON}.json")
+try: LOG = json.load(open(logp))
+except Exception: LOG = {"props": {}, "totals": {}}
+def kickoff(g_):
+    try: return datetime.datetime.strptime(f"{g_['day']} {g_['time']}", "%Y-%m-%d %H:%M").replace(tzinfo=ET)
+    except Exception: return None
+game_of = {}
+for g_ in sched:
+    for t_ in (g_["away"], g_["home"]): game_of.setdefault(t_, g_)
+started = lambda t_: (kickoff(game_of[t_]) or now_et) <= now_et if t_ in game_of else True
+tier = lambda p_: "Lock" if p_ >= 78 else "Strong" if p_ >= 70 else "Lean"
+# drop pending picks for games not started yet (they get re-logged fresh below)
+for k_, e_ in list(LOG["props"].items()):
+    if e_["status"] == "pending" and e_["team"] in game_of and e_["week"] == game_of[e_["team"]]["week"] and not started(e_["team"]): del LOG["props"][k_]
+for p_ in props:
+    if started(p_["team"]): continue
+    k_ = f"{p_['week']}|{p_['id']}|{p_['stat']}"
+    LOG["props"][k_] = {"id": p_["id"], "name": p_["name"], "pos": p_["pos"], "team": p_["team"], "opp": p_["opp"], "week": p_["week"],
+                        "stat": p_["stat"], "label": p_["label"], "line": p_["line"], "prob": p_["prob"], "tier": tier(p_["prob"]), "status": "pending"}
+for t_ in totals:
+    if started(t_["home"]): continue
+    LOG["totals"][f"{t_['week']}|{t_['away']}@{t_['home']}"] = {"away": t_["away"], "home": t_["home"], "week": t_["week"], "proj": t_["total"],
+        "over": t_["over"], "under": t_["under"], "status": "pending"}
+# grade
+STATCOL = {"pyd": "passing_yards", "ptd": "passing_tds", "qbryd": "rushing_yards", "ryd": "rushing_yards", "car": "carries",
+           "rec": "receptions", "recyd": "receiving_yards", "anytd": "anytd"}
+pwk = pw.set_index(["player_id", "week"])
+def team_done(team, week):
+    g = games[(games.week == week) & ((games.home_team == team) | (games.away_team == team))]
+    return len(g) and g.result.notna().all()
+for e_ in LOG["props"].values():
+    if e_["status"] != "pending" or e_["week"] > last_week: continue
+    if (e_["id"], e_["week"]) in pwk.index:
+        row = pwk.loc[(e_["id"], e_["week"])]
+        if isinstance(row, pd.DataFrame): row = row.iloc[0]
+        act = float(row[STATCOL[e_["stat"]]]); e_["actual"] = act; e_["status"] = "hit" if act >= e_["line"] else "miss"
+    elif team_done(e_["team"], e_["week"]): e_["status"] = "void"
+for e_ in LOG["totals"].values():
+    if e_["status"] != "pending": continue
+    g = games[(games.week == e_["week"]) & (games.home_team == e_["home"]) & (games.away_team == e_["away"])]
+    if len(g) and pd.notna(g.iloc[0].result):
+        act = float(g.iloc[0].home_score + g.iloc[0].away_score); e_["actual"] = act; e_["status"] = "done"
+        e_["overHit"] = act > e_["over"]["line"]; e_["underHit"] = act < e_["under"]["line"]; e_["err"] = round(abs(act - e_["proj"]), 1)
+json.dump(LOG, open(logp, "w"), separators=(",", ":"))
+graded = [e_ for e_ in LOG["props"].values() if e_["status"] in ("hit", "miss")]
+def rate(L):
+    h_ = sum(1 for e_ in L if e_["status"] == "hit"); return {"n": len(L), "hit": h_, "pct": round(100 * h_ / len(L)) if L else None}
+tdone = [e_ for e_ in LOG["totals"].values() if e_["status"] == "done"]
+record = {"overall": rate(graded), "tiers": {t_: rate([e_ for e_ in graded if e_["tier"] == t_]) for t_ in ("Lock", "Strong", "Lean")},
+          "stats": {lab_: rate([e_ for e_ in graded if e_["label"] == lab_]) for lab_ in sorted(set(e_["label"] for e_ in graded))},
+          "weeks": {str(w_): rate([e_ for e_ in graded if e_["week"] == w_]) for w_ in sorted(set(e_["week"] for e_ in graded))},
+          "totals": {"n": len(tdone), "overHit": sum(e_["overHit"] for e_ in tdone), "underHit": sum(e_["underHit"] for e_ in tdone),
+                     "avgErr": round(float(np.mean([e_["err"] for e_ in tdone])), 1) if tdone else None},
+          "recent": sorted(graded, key=lambda e_: (-e_["week"], -e_["prob"]))[:40],
+          "pending": sum(1 for e_ in LOG["props"].values() if e_["status"] == "pending")}
+
 injury_map = {}
 for p in players:
     a_, l_ = avail(p["id"])
@@ -669,7 +775,7 @@ for p in players:
 
 out = {"season": SEASON, "lastWeek": last_week, "nextWeek": next_week,
        "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map,
+       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map, "record": record,
        "lg": {c: {k: r(v, 3) for k, v in d.items()} for c, d in lg.items()}}
 js = json.dumps(out, separators=(",", ":"), allow_nan=False, default=str)
 with open(os.path.join(OUT, "data.json"), "w") as f: f.write(js)
