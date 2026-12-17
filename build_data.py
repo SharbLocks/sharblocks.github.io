@@ -49,6 +49,25 @@ F = ["completions","attempts","passing_yards","passing_tds","passing_interceptio
 KEYS = ["cmp","att","pyd","ptd","int","sk","car","ryd","rtd","rec","tgt","recyd","rectd","yac",
         "tkl","ast","tfl","sacks","qbh","dint","pd","ff","dtd"]
 pw[F] = pw[F].fillna(0)
+# ---- data checks: only finished games, and no impossible stat lines ----
+played_ids = set(games[games.result.notna()].game_id)
+before = len(pw); pw = pw[pw.game_id.isin(played_ids)]
+if len(pw) < before: print(f"data check: dropped {before - len(pw)} rows from games not yet played")
+_rc = pbp[(pbp.complete_pass == 1) & pbp.receiver_player_id.notna()].groupby(["receiver_player_id", "week"]).agg(
+    _rec=("complete_pass", "size"), _recyd=("receiving_yards", "sum"), _yac=("yards_after_catch", "sum"))
+_ru = pbp[(pbp.rush_attempt == 1) & pbp.rusher_player_id.notna()].groupby(["rusher_player_id", "week"]).agg(
+    _car=("rush_attempt", "size"), _ryd=("rushing_yards", "sum"))
+_rc.index.names = _ru.index.names = ["player_id", "week"]
+pw = pw.join(_rc, on=["player_id", "week"]).join(_ru, on=["player_id", "week"])
+for c_ in ("_rec", "_recyd", "_yac", "_car", "_ryd"): pw[c_] = pw[c_].fillna(0)
+bad_rec = (pw.receptions == 0) & (pw.receiving_yards != 0) | (pw.receptions > pw.targets)
+bad_run = (pw.carries == 0) & (pw.rushing_yards != 0)
+pw.loc[bad_rec, "receptions"] = pw.loc[bad_rec, "_rec"]; pw.loc[bad_rec, "receiving_yards"] = pw.loc[bad_rec, "_recyd"]
+pw.loc[bad_rec, "receiving_yards_after_catch"] = pw.loc[bad_rec, "_yac"]
+pw.loc[bad_rec & (pw.receptions == 0), "receiving_tds"] = 0
+pw.loc[bad_run, "carries"] = pw.loc[bad_run, "_car"]; pw.loc[bad_run, "rushing_yards"] = pw.loc[bad_run, "_ryd"]
+if bad_rec.sum() or bad_run.sum(): print(f"data check: fixed {int(bad_rec.sum() + bad_run.sum())} impossible stat lines using play-by-play")
+pw = pw.drop(columns=["_rec", "_recyd", "_yac", "_car", "_ryd"])
 pw = pw[(pw[F].abs().sum(axis=1) > 0)]
 latest = pw.sort_values("week").groupby("player_id").tail(1).set_index("player_id")
 rosinfo = ros.sort_values("week").groupby("gsis_id").tail(1).set_index("gsis_id")
