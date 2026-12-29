@@ -581,6 +581,15 @@ function zoneTable(title,obj,labels,lgk,unit){
   return `<div><h3>${title}</h3><div class="scroll"><table><thead><tr><th>Zone</th><th>Plays</th><th>${unit}</th><th>EPA/play</th><th>Rank</th></tr></thead><tbody>
   ${Object.entries(labels).map(([z,l])=>{const v=obj[z]||{};return `<tr><td>${l}</td><td>${v.n??"–"}</td><td>${fmt(v.ypa??v.ypt??v.ypc,1)}</td><td>${fmt(v.epa,2)}</td><td>${rk(v.rk)}</td></tr>`}).join("")}</tbody></table></div></div>`;
 }
+/* play style: how often a team does something, rank 1 = most often (not good or bad, so ranks stay grey) */
+const FTN=`Charting: FTN Data via nflverse, <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener" style="color:inherit">CC BY-SA 4.0</a>.`;
+const AN={"short left":"Short left","short middle":"Short middle","short right":"Short right","mid left":"Medium left","mid middle":"Medium middle","mid right":"Medium right","deep left":"Deep left","deep middle":"Deep middle","deep right":"Deep right"};
+function areaTable(t){const d=D.areaDef&&D.areaDef[t];if(!d)return "";
+  return `<div><h3>Defense by target area</h3><table><thead><tr><th>Area</th><th>Targets</th><th>Yds/tgt</th><th>Rank</th></tr></thead><tbody>${Object.keys(AN).filter(k=>d[k]).map(k=>`<tr><td>${AN[k]}</td><td>${d[k].n}</td><td>${fmt(d[k].ypt,1)}</td><td>${rk(d[k].rk)}</td></tr>`).join("")}</tbody></table></div>`;}
+function stylePanel(t){const s=D.style&&D.style[t];if(!s)return "";
+  const tb=(title,rows)=>{const R=rows.filter(([k])=>s[k]);return R.length?`<div><h3>${title}</h3><table><thead><tr><th>Tendency</th><th>Rate</th><th>Rank</th></tr></thead><tbody>${R.map(([k,l])=>`<tr><td style="white-space:normal">${l}</td><td>${fmt(s[k].pct)}%</td><td><span class="rk m">#${s[k].rk}</span></td></tr>`).join("")}</tbody></table></div>`:""};
+  return `<section class="panel"><h2>Play Style</h2><div class="grid2" style="margin-top:12px">${tb("On offense",[["pa","Play action"],["screen","Screen passes"],["motion","Motion"],["rpo","Run-pass options"],["nohud","No huddle"]])}${tb("On defense",[["blitz","Blitz"],["box","8+ in the box on runs"]])}${areaTable(t)}</div>
+  <p class="muted small">Tendencies: rank 1 does it most often. ${D.areaDef&&D.areaDef[t]?"Target areas: short is under 10 yards, medium 10–19, deep 20+. Rank 1 allows the fewest yards per target. ":""}${FTN}</p></section>`;}
 function teamView(t){
   const T=D.teams[t];const roster=D.players.filter(p=>p.team===t).sort((a,b)=>weight(b)-weight(a));
   const weak=[];const chk=(o,lab,src)=>Object.entries(o).forEach(([z,v])=>{if(v.rk>=25)weak.push(`#${v.rk} vs ${lab[z]}`)});
@@ -599,6 +608,7 @@ function teamView(t){
   <div class="grid2" style="margin-top:14px">${zoneTable("Pass defense by depth",T.dDepth,{short:"Short 0–9",mid:"Mid 10–19",deep:"Deep 20+"},"depth","Yds/att")}${zoneTable("Pass defense by field side",T.dSide,{left:"Left",middle:"Middle",right:"Right"},"side","Yds/att")}
   ${zoneTable("Coverage by position targeted",T.dPos,{WR:"Wide receivers",TE:"Tight ends",RB:"Running backs"},"pos","Yds/tgt")}${zoneTable("Run defense by gap",T.dRun,{inside:"Inside",tackle:"Off tackle",outside:"Outside"},"run","Yds/carry")}</div>
   <p class="muted small">Rank 1 is the best defense in that area. Lower EPA allowed is better.</p></section>
+  ${stylePanel(t)}
   ${(()=>{const I=roster.filter(p=>D.inj&&D.inj[p.id]&&!/Practice squad|Released|Retired/.test(D.inj[p.id].l));return I.length?`<section class="panel"><h2>Injury Report</h2><div class="plist" style="margin-top:10px">${I.map(p=>`<button class="pitem" data-id="${p.id}"><div><div class="nm">${esc(p.name)}<span class="pos">${p.pos}</span>${injB(p.id)}</div><div class="sub">${esc(D.inj[p.id].l)}</div></div></button>`).join("")}</div></section>`:""})()}
   <section class="panel"><h2>Roster</h2><div class="plist">${roster.slice(0,48).map(p=>`<button class="pitem" data-id="${p.id}"><div><div class="nm">${esc(p.name)}<span class="pos">${p.pos}</span>${injB(p.id)}</div><div class="sub">${headline(p)}</div></div></button>`).join("")}</div></section>`;
 }
@@ -653,7 +663,7 @@ function picksView(){
   return `<div class="sec"><h2>Picks</h2><span>${D.props.length} props</span></div>
   <div class="rail" style="padding-bottom:2px;gap:8px">${[["ALL","All"],["lock","Locks 78%+"],["strong","Strong 70–77%"],["lean","Leans"]].map(([k,l])=>`<button class="chip ${state.ptier===k?"on":""}" style="flex:none" data-pt="${k}">${l}</button>`).join("")}</div>
   <div class="rail" style="padding-bottom:2px;gap:8px"><button class="game ${state.pgame==="ALL"?"on":""}" style="flex:none" data-pg="ALL">All games</button>${D.schedule.map(s=>{const id=gid(s);return `<button class="game ${state.pgame===id?"on":""}" style="flex:none" data-pg="${id}">${s.away} @ ${s.home}</button>`}).join("")}</div>
-  <div class="pgrid" id="plistPk"></div>
+  <div class="pgrid" id="plistPk"></div>${D.style&&Object.keys(D.style).length?`<p class="muted small" style="margin:0">${FTN}</p>`:""}
   <div class="sec"><h2>Game totals</h2><span>Projected</span></div><div class="rail" id="totPk"></div>
   ${recordPanel()}
   <details class="panel fold"><summary>How picks work</summary><p class="muted small" style="margin:8px 0 0">I set each line from the player's game-by-game numbers, adjusted for what his opponent allows to his position, the weather forecast and the injury report. Players listed out or doubtful are left off. The percentage is my estimated chance the prop hits. These aren't sportsbook lines, so check yours: if your book's line is lower than mine, the pick is safer. For fun only, not betting advice.</p></details>`;

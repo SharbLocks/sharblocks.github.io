@@ -541,6 +541,86 @@ def snap_mult(pid, stat):
 for p in players:
     if p["id"] in snap: p["snap"] = {"s": round(snap[p["id"]]["season"] * 100), "l3": round(snap[p["id"]]["last3"] * 100), "wk": snap[p["id"]]["wk"]}
 
+# ---------------- play style: blitz, play calls, target areas ----------------
+# Shown as notes only. In a walk-forward test (fit on 2025, checked on 2026) none of these made the projections
+# reliably more accurate, so they never touch proj or prob.
+# Blitz, box and play-call charting: FTN Data via nflverse (CC-BY-SA 4.0), this season, about two days after each game.
+# Target areas (depth x side) come from this season's play-by-play. They are not routes: no free source publishes
+# route types or man/zone during the season, so nothing here may be labeled a route.
+def fetch(name, url):
+    p_ = os.path.join(RAW, name)
+    urllib.request.urlretrieve(url, p_)
+    return pd.read_parquet(p_)
+def ranks(d):
+    """1 = highest rate in the league"""
+    return {t: i + 1 for i, (t, _) in enumerate(sorted(d.items(), key=lambda x: -x[1]))}
+STYLE_MIN = 100  # plays needed before a team's rate means anything
+style = {}
+try:
+    ftn = fetch(f"ftn_charting_{SEASON}.parquet", f"{B}/ftn_charting/ftn_charting_{SEASON}.parquet").drop(columns=["season", "week"])
+    ch = pbp.merge(ftn, left_on=["game_id", "play_id"], right_on=["nflverse_game_id", "nflverse_play_id"])
+    db_ = ch[(ch.qb_dropback == 1) & ch.n_blitzers.notna()].copy(); ru_ = ch[(ch.rush_attempt == 1) & (ch.qb_scramble != 1) & ch.n_defense_box.notna()].copy()
+    sn_ = ch[ch.play_type.isin(["pass", "run"])].copy()
+    db_["blitz"] = db_.n_blitzers > 0; ru_["box"] = ru_.n_defense_box >= 8
+    for k, df, by, col in (("blitz", db_, "defteam", "blitz"), ("box", ru_, "defteam", "box"), ("pa", db_, "posteam", "is_play_action"),
+                           ("screen", db_, "posteam", "is_screen_pass"), ("motion", sn_, "posteam", "is_motion"), ("rpo", sn_, "posteam", "is_rpo"),
+                           ("nohud", sn_, "posteam", "is_no_huddle")):
+        g_ = df.assign(_v=df[col].astype(float)).groupby(by)._v.agg(["mean", "size"])
+        rate_ = g_[g_["size"] >= STYLE_MIN]["mean"].to_dict(); rk_ = ranks(rate_)
+        for t in rate_: style.setdefault(t, {})[k] = {"pct": r(rate_[t] * 100, 0), "rk": rk_[t]}
+except Exception as e: print("play charting unavailable:", e)
+AREAS = {f"{d} {s_}": f"{lab} {s_}" for d, lab in (("short", "short"), ("mid", "medium"), ("deep", "deep")) for s_ in ("left", "middle", "right")}
+AREA_MIN = 15  # throws a defense must have faced in an area before it is ranked
+ar_ = pas[pas.receiver_player_id.notna() & pas.pass_location.isin(["left", "middle", "right"])].copy()
+ar_["area"] = ar_.depth + " " + ar_.pass_location
+areas = {}; area_def = {}
+for pid, g in ar_.groupby("receiver_player_id"):
+    if len(g) >= 20: areas[pid] = [[k, r(v * 100, 0)] for k, v in g.area.value_counts(normalize=True).head(2).items()]
+for an_, g in ar_.groupby("area"):
+    a_ = g.groupby("defteam").yards_gained.agg(["mean", "size"]); a_ = a_[a_["size"] >= AREA_MIN]
+    if len(a_) < 24: continue  # too few teams to rank
+    for i, (t, v) in enumerate(a_["mean"].sort_values().items()):
+        area_def.setdefault(t, {})[an_] = {"n": int(a_["size"][t]), "ypt": r(v), "rk": i + 1, "of": len(a_)}
+def nth(rk, n):
+    """1 -> 'most in the NFL', 3 -> '3rd most', last -> 'fewest in the NFL'"""
+    lo = n - rk + 1; k = min(rk, lo); word = "most" if rk <= lo else "fewest"
+    if k == 1: return f"{word} in the NFL"
+    return f"{k}{'th' if 10 <= k % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(k % 10, 'th')} {word}"
+STYLE_N = {k: sum(1 for v in style.values() if k in v) for k in ("blitz", "box", "pa", "screen")}
+def area_note(pid, opp_):
+    """how the opponent defends this receiver's top target areas, naming the one where it stands out most"""
+    L_ = [(k, area_def[opp_][k]) for k, _ in areas[pid] if k in area_def.get(opp_, {})]
+    if not L_: return None
+    out_ = lambda v: min(v["rk"], v["of"] - v["rk"] + 1)
+    k, v = min(L_, key=lambda x: out_(x[1])); i = out_(v)
+    if i > 8: return f"{opp_} is about average at defending those areas"
+    good = v["rk"] <= v["of"] / 2; word = "best" if good else "worst"
+    place = word if i == 1 else f"{i}{ {2: 'nd', 3: 'rd'}.get(i, 'th')} {word}"
+    return f"{opp_} is {'tough' if good else 'weak'} against {AREAS[k]} throws: {v['ypt']} yards per target, {place} in the NFL"
+def style_notes(pid, pos, team, opp_, stat):
+    """matchup notes: where a receiver is targeted and how the opponent defends it, then whatever is most unusual about this matchup"""
+    out_ = []; cap = 2
+    if stat in ("rec", "recyd") or (stat == "anytd" and pos != "RB"):
+        if pid in areas:
+            out_.append("Targeted most: " + ", ".join(f"{AREAS[k]} {int(v)}%" for k, v in areas[pid]))
+            an_ = area_note(pid, opp_)
+            if an_: out_.append(an_); cap = 3
+        want = [("blitz", opp_), ("screen", team)]
+    elif stat in ("pyd", "ptd"): want = [("blitz", opp_), ("pa", team)]
+    elif stat == "qbryd": want = [("blitz", opp_)]
+    else: want = [("box", opp_)]
+    TXT = {"blitz": "{t} blitzes on {p}% of dropbacks, {n}", "screen": "{t} throws screens on {p}% of dropbacks, {n}", "pa": "{t} uses play action on {p}% of dropbacks, {n}",
+           "box": "{t} puts 8+ defenders in the box on {p}% of runs, {n}"}
+    c_ = []
+    for k, t in want:
+        v = style.get(t, {}).get(k)
+        if v: c_.append((min(v["rk"], STYLE_N[k] - v["rk"] + 1), TXT[k].format(t=t, p=int(v["pct"]), n=nth(v["rk"], STYLE_N[k]))))
+    c_.sort(key=lambda x: x[0])
+    # always at least one note; more only when they stand out (top or bottom 8)
+    for i, txt in c_:
+        if len(out_) < cap and (not out_ or i <= 8): out_.append(txt)
+    return ["Matchup: " + n_ for n_ in out_]
+
 # ---------------- prop picks for next week ----------------
 pw["anytd"] = pw.rushing_tds + pw.receiving_tds
 PSTAT = {  # stat: (column, label, ladder, positions)
@@ -641,6 +721,7 @@ if next_week:
             if e_.get("notes") and wx_mult(tm_, sk) != 1.0: reasons.append("Weather: " + "; ".join(e_["notes"]))
             reasons.extend("Injuries: " + n_ for n_ in inotes)
             reasons.extend(snotes + gnotes)
+            reasons.extend(style_notes(pid, pos, tm_, o, sk))
             if av == "q": risk = f"Listed {avl}, may not play"
             props.append({"id": pid, "name": L.player_display_name, "pos": L.position, "team": tm_, "opp": o,
                           "home": home_of[tm_], "week": gweek.get(tm_), "inj": avl if av == "q" else None, "stat": sk, "label": lab, "line": T, "proj": r(proj, 1),
@@ -794,7 +875,7 @@ for p in players:
 
 out = {"season": SEASON, "lastWeek": last_week, "nextWeek": next_week,
        "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map, "record": record,
+       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map, "record": record, "style": style, "areaDef": area_def,
        "lg": {c: {k: r(v, 3) for k, v in d.items()} for c, d in lg.items()}}
 js = json.dumps(out, separators=(",", ":"), allow_nan=False, default=str)
 with open(os.path.join(OUT, "data.json"), "w") as f: f.write(js)
