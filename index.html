@@ -397,7 +397,7 @@ const GROUP={QB:["pyd","ptd","int","cmpPct","ypa","sk","ryd","rtd"],RB:["car","r
   WR:["tgt","rec","recyd","ypr","rectd","yac","ryd","scrim"],TE:["tgt","rec","recyd","ypr","rectd","yac","ryd","scrim"],
   DEF:["ttkl","tkl","tfl","sacks","qbh","dint","pd","ff"]};
 const grpOf=p=>["QB","RB","WR","TE"].includes(p.grp)?p.grp:"DEF";
-const TREND={QB:["pyd","ptd","int","ryd"],RB:["ryd","car","recyd","rec"],WR:["recyd","rec","tgt","rectd"],TE:["recyd","rec","tgt","rectd"],DEF:["ttkl","sacks","qbh","pd"]};
+const TREND={QB:["pyd","ptd","int","ryd"],RB:["ryd","car","rtd","recyd","rec","rectd"],WR:["recyd","rec","tgt","rectd"],TE:["recyd","rec","tgt","rectd"],DEF:["ttkl","sacks","qbh","pd"]};
 function wkVal(w,k){const i=K[k];if(k==="ttkl")return (w[K.tkl]||0)+(w[K.ast]||0);if(k==="scrim")return (w[K.ryd]||0)+(w[K.recyd]||0);return i==null?null:w[i]}
 
 async function boot(){
