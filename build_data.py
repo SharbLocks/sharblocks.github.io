@@ -738,7 +738,7 @@ if next_week:
 projections = {}
 if next_week:
     PCOLS = {"QB": [("pyd","passing_yards"),("ptd","passing_tds"),("int","passing_interceptions"),("car","carries"),("ryd","rushing_yards")],
-             "RB": [("car","carries"),("ryd","rushing_yards"),("rtd","rushing_tds"),("tgt","targets"),("rec","receptions"),("recyd","receiving_yards")],
+             "RB": [("car","carries"),("ryd","rushing_yards"),("rtd","rushing_tds"),("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds")],
              "WR": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds"),("ryd","rushing_yards")],
              "TE": [("tgt","targets"),("rec","receptions"),("recyd","receiving_yards"),("rectd","receiving_tds")]}
     pinfo = {p["id"]: p for p in players}
