@@ -541,11 +541,12 @@ def snap_mult(pid, stat):
 for p in players:
     if p["id"] in snap: p["snap"] = {"s": round(snap[p["id"]]["season"] * 100), "l3": round(snap[p["id"]]["last3"] * 100), "wk": snap[p["id"]]["wk"]}
 
-# ---------------- play style: blitz, play calls, routes, man/zone ----------------
+# ---------------- play style: blitz, play calls, target areas ----------------
 # Shown as notes only. In a walk-forward test (fit on 2025, checked on 2026) none of these made the projections
 # reliably more accurate, so they never touch proj or prob.
 # Blitz, box and play-call charting: FTN Data via nflverse (CC-BY-SA 4.0), this season, about two days after each game.
-# Routes and man/zone come out only after the season ends, so last season's file is used until then.
+# Target areas (depth x side) come from this season's play-by-play. They are not routes: no free source publishes
+# route types or man/zone during the season, so nothing here may be labeled a route.
 def fetch(name, url):
     p_ = os.path.join(RAW, name)
     urllib.request.urlretrieve(url, p_)
@@ -568,51 +569,56 @@ try:
         rate_ = g_[g_["size"] >= STYLE_MIN]["mean"].to_dict(); rk_ = ranks(rate_)
         for t in rate_: style.setdefault(t, {})[k] = {"pct": r(rate_[t] * 100, 0), "rk": rk_[t]}
 except Exception as e: print("play charting unavailable:", e)
-routes = {}; route_season = None
-for ys_ in (SEASON, SEASON - 1):
-    try:
-        pt_ = fetch(f"pbp_participation_{ys_}.parquet", f"{B}/pbp_participation/pbp_participation_{ys_}.parquet")
-        pb_ = pbp if ys_ == SEASON else fetch(f"play_by_play_{ys_}.parquet", f"{B}/pbp/play_by_play_{ys_}.parquet")
-        x_ = pb_[pb_.season_type == "REG"].merge(pt_[["nflverse_game_id", "play_id", "route", "defense_man_zone_type"]],
-                                                 left_on=["game_id", "play_id"], right_on=["nflverse_game_id", "play_id"])
-        mz_ = x_[x_.defense_man_zone_type.isin(["MAN_COVERAGE", "ZONE_COVERAGE"])]
-        g_ = (mz_.defense_man_zone_type == "MAN_COVERAGE").groupby(mz_.defteam).agg(["mean", "size"])
-        rate_ = g_[g_["size"] >= STYLE_MIN]["mean"].to_dict(); rk_ = ranks(rate_)
-        for t in rate_: style.setdefault(t, {})["man"] = {"pct": r(rate_[t] * 100, 0), "rk": rk_[t]}
-        rt_ = x_[x_.route.fillna("").ne("") & x_.receiver_player_id.notna()]
-        for pid, g in rt_.groupby("receiver_player_id"):
-            if len(g) >= 40: routes[pid] = [[k, r(v * 100, 0)] for k, v in g.route.value_counts(normalize=True).head(3).items()]
-        route_season = ys_; break
-    except Exception as e: print(f"routes/coverage {ys_} unavailable:", e)
-ROUTE = {"QUICK OUT": "quick outs", "HITCH/CURL": "hitches/curls", "GO": "go routes", "SCREEN": "screens", "IN/DIG": "in routes", "DEEP OUT": "deep outs",
-         "SHALLOW CROSS/DRAG": "shallow crosses", "SLANT": "slants", "POST": "posts", "SWING": "swing passes", "CORNER": "corner routes",
-         "WHEEL": "wheel routes", "TEXAS/ANGLE": "angle routes"}
+AREAS = {f"{d} {s_}": f"{lab} {s_}" for d, lab in (("short", "short"), ("mid", "medium"), ("deep", "deep")) for s_ in ("left", "middle", "right")}
+AREA_MIN = 15  # throws a defense must have faced in an area before it is ranked
+ar_ = pas[pas.receiver_player_id.notna() & pas.pass_location.isin(["left", "middle", "right"])].copy()
+ar_["area"] = ar_.depth + " " + ar_.pass_location
+areas = {}; area_def = {}
+for pid, g in ar_.groupby("receiver_player_id"):
+    if len(g) >= 20: areas[pid] = [[k, r(v * 100, 0)] for k, v in g.area.value_counts(normalize=True).head(2).items()]
+for an_, g in ar_.groupby("area"):
+    a_ = g.groupby("defteam").yards_gained.agg(["mean", "size"]); a_ = a_[a_["size"] >= AREA_MIN]
+    if len(a_) < 24: continue  # too few teams to rank
+    for i, (t, v) in enumerate(a_["mean"].sort_values().items()):
+        area_def.setdefault(t, {})[an_] = {"n": int(a_["size"][t]), "ypt": r(v), "rk": i + 1, "of": len(a_)}
 def nth(rk, n):
     """1 -> 'most in the NFL', 3 -> '3rd most', last -> 'fewest in the NFL'"""
     lo = n - rk + 1; k = min(rk, lo); word = "most" if rk <= lo else "fewest"
     if k == 1: return f"{word} in the NFL"
     return f"{k}{'th' if 10 <= k % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(k % 10, 'th')} {word}"
-STYLE_N = {k: sum(1 for v in style.values() if k in v) for k in ("blitz", "box", "pa", "screen", "man")}
+STYLE_N = {k: sum(1 for v in style.values() if k in v) for k in ("blitz", "box", "pa", "screen")}
+def area_note(pid, opp_):
+    """how the opponent defends this receiver's top target areas, naming the one where it stands out most"""
+    L_ = [(k, area_def[opp_][k]) for k, _ in areas[pid] if k in area_def.get(opp_, {})]
+    if not L_: return None
+    out_ = lambda v: min(v["rk"], v["of"] - v["rk"] + 1)
+    k, v = min(L_, key=lambda x: out_(x[1])); i = out_(v)
+    if i > 8: return f"{opp_} is about average at defending those areas"
+    good = v["rk"] <= v["of"] / 2; word = "best" if good else "worst"
+    place = word if i == 1 else f"{i}{ {2: 'nd', 3: 'rd'}.get(i, 'th')} {word}"
+    return f"{opp_} is {'tough' if good else 'weak'} against {AREAS[k]} throws: {v['ypt']} yards per target, {place} in the NFL"
 def style_notes(pid, pos, team, opp_, stat):
-    """up to two matchup notes: the receiver's routes, then whatever is most unusual about this matchup"""
-    out_ = []
+    """matchup notes: where a receiver is targeted and how the opponent defends it, then whatever is most unusual about this matchup"""
+    out_ = []; cap = 2
     if stat in ("rec", "recyd") or (stat == "anytd" and pos != "RB"):
-        if pid in routes: out_.append(f"Routes ({route_season}): " + ", ".join(f"{int(v)}% {ROUTE.get(k, k.lower())}" for k, v in routes[pid][:2]) + " (share of targets)")
-        want = [("blitz", opp_), ("man", opp_), ("screen", team)]
-    elif stat in ("pyd", "ptd"): want = [("blitz", opp_), ("man", opp_), ("pa", team)]
-    elif stat == "qbryd": want = [("blitz", opp_), ("man", opp_)]
+        if pid in areas:
+            out_.append("Targeted most: " + ", ".join(f"{AREAS[k]} {int(v)}%" for k, v in areas[pid]))
+            an_ = area_note(pid, opp_)
+            if an_: out_.append(an_); cap = 3
+        want = [("blitz", opp_), ("screen", team)]
+    elif stat in ("pyd", "ptd"): want = [("blitz", opp_), ("pa", team)]
+    elif stat == "qbryd": want = [("blitz", opp_)]
     else: want = [("box", opp_)]
-    TXT = {"blitz": "{t} blitzes on {p}% of dropbacks, {n}", "man": "{t} played man coverage on {p}% of passes in " + str(route_season) + ", {n}",
-           "screen": "{t} throws screens on {p}% of dropbacks, {n}", "pa": "{t} uses play action on {p}% of dropbacks, {n}",
+    TXT = {"blitz": "{t} blitzes on {p}% of dropbacks, {n}", "screen": "{t} throws screens on {p}% of dropbacks, {n}", "pa": "{t} uses play action on {p}% of dropbacks, {n}",
            "box": "{t} puts 8+ defenders in the box on {p}% of runs, {n}"}
     c_ = []
     for k, t in want:
         v = style.get(t, {}).get(k)
         if v: c_.append((min(v["rk"], STYLE_N[k] - v["rk"] + 1), TXT[k].format(t=t, p=int(v["pct"]), n=nth(v["rk"], STYLE_N[k]))))
     c_.sort(key=lambda x: x[0])
-    # always one note; a second only when it stands out (top or bottom 8)
+    # always at least one note; more only when they stand out (top or bottom 8)
     for i, txt in c_:
-        if len(out_) < 2 and (not out_ or i <= 8): out_.append(txt)
+        if len(out_) < cap and (not out_ or i <= 8): out_.append(txt)
     return ["Matchup: " + n_ for n_ in out_]
 
 # ---------------- prop picks for next week ----------------
@@ -869,7 +875,7 @@ for p in players:
 
 out = {"season": SEASON, "lastWeek": last_week, "nextWeek": next_week,
        "updated": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map, "record": record, "style": style, "routeSeason": route_season,
+       "keys": KEYS, "players": players, "teams": teams, "matchups": matchups, "schedule": sched, "props": props, "proj": projections, "totals": totals, "inj": injury_map, "record": record, "style": style, "areaDef": area_def,
        "lg": {c: {k: r(v, 3) for k, v in d.items()} for c, d in lg.items()}}
 js = json.dumps(out, separators=(",", ":"), allow_nan=False, default=str)
 with open(os.path.join(OUT, "data.json"), "w") as f: f.write(js)

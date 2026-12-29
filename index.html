@@ -583,10 +583,13 @@ function zoneTable(title,obj,labels,lgk,unit){
 }
 /* play style: how often a team does something, rank 1 = most often (not good or bad, so ranks stay grey) */
 const FTN=`Charting: FTN Data via nflverse, <a href="https://creativecommons.org/licenses/by-sa/4.0/" target="_blank" rel="noopener" style="color:inherit">CC BY-SA 4.0</a>.`;
+const AN={"short left":"Short left","short middle":"Short middle","short right":"Short right","mid left":"Medium left","mid middle":"Medium middle","mid right":"Medium right","deep left":"Deep left","deep middle":"Deep middle","deep right":"Deep right"};
+function areaTable(t){const d=D.areaDef&&D.areaDef[t];if(!d)return "";
+  return `<div><h3>Defense by target area</h3><table><thead><tr><th>Area</th><th>Targets</th><th>Yds/tgt</th><th>Rank</th></tr></thead><tbody>${Object.keys(AN).filter(k=>d[k]).map(k=>`<tr><td>${AN[k]}</td><td>${d[k].n}</td><td>${fmt(d[k].ypt,1)}</td><td>${rk(d[k].rk)}</td></tr>`).join("")}</tbody></table></div>`;}
 function stylePanel(t){const s=D.style&&D.style[t];if(!s)return "";
   const tb=(title,rows)=>{const R=rows.filter(([k])=>s[k]);return R.length?`<div><h3>${title}</h3><table><thead><tr><th>Tendency</th><th>Rate</th><th>Rank</th></tr></thead><tbody>${R.map(([k,l])=>`<tr><td style="white-space:normal">${l}</td><td>${fmt(s[k].pct)}%</td><td><span class="rk m">#${s[k].rk}</span></td></tr>`).join("")}</tbody></table></div>`:""};
-  return `<section class="panel"><h2>Play Style</h2><div class="grid2" style="margin-top:12px">${tb("On offense",[["pa","Play action"],["screen","Screen passes"],["motion","Motion"],["rpo","Run-pass options"],["nohud","No huddle"]])}${tb("On defense",[["blitz","Blitz"],["box","8+ in the box on runs"],["man",`Man coverage (${D.routeSeason} season)`]])}</div>
-  <p class="muted small">Rank 1 does it most often. ${FTN}</p></section>`;}
+  return `<section class="panel"><h2>Play Style</h2><div class="grid2" style="margin-top:12px">${tb("On offense",[["pa","Play action"],["screen","Screen passes"],["motion","Motion"],["rpo","Run-pass options"],["nohud","No huddle"]])}${tb("On defense",[["blitz","Blitz"],["box","8+ in the box on runs"]])}${areaTable(t)}</div>
+  <p class="muted small">Tendencies: rank 1 does it most often. ${D.areaDef&&D.areaDef[t]?"Target areas: short is under 10 yards, medium 10–19, deep 20+. Rank 1 allows the fewest yards per target. ":""}${FTN}</p></section>`;}
 function teamView(t){
   const T=D.teams[t];const roster=D.players.filter(p=>p.team===t).sort((a,b)=>weight(b)-weight(a));
   const weak=[];const chk=(o,lab,src)=>Object.entries(o).forEach(([z,v])=>{if(v.rk>=25)weak.push(`#${v.rk} vs ${lab[z]}`)});
