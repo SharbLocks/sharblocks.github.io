@@ -206,6 +206,22 @@ a.chip{text-decoration:none;color:var(--accent);border-color:var(--accent)}
 .back{background:none;border:0;color:var(--accent2);font:600 14px var(--body);cursor:pointer;padding:0;margin-bottom:10px}
 @media (max-width:560px){.cmp-pick{grid-template-columns:1fr}.card-head .nm{font-size:28px}.bar{grid-template-columns:90px 1fr 40px}}
 @media (prefers-reduced-motion:no-preference){.panel{animation:in .25s ease-out both}@keyframes in{from{transform:translateY(4px)}to{transform:none}}}
+
+/* hit counts beside each prop */
+.hits{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.hit{display:flex;align-items:center;justify-content:space-between;gap:8px;background:var(--panel);border-radius:5px;padding:8px 12px;font-size:13px;color:var(--muted)}
+.hit b{font:800 26px/1 var(--display);font-variant-numeric:tabular-nums;color:var(--fg);white-space:nowrap}
+.hit.g b{color:var(--good)}.hit.y b{color:var(--accent)}.hit.r b{color:var(--bad)}
+.hbars{position:relative;display:flex;gap:2px;height:74px;padding-top:16px}
+.hbars .c{flex:1;min-width:0;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%}
+.hbars .c i{display:block;width:100%;max-width:24px;min-height:2px;border-radius:4px 4px 0 0;background:#526376}
+.hbars .c.ok i{background:var(--good)}
+.hbars .c em{position:relative;z-index:1;background:var(--panel2);padding:0 2px;font:600 12px/14px var(--body);margin-bottom:1px;color:var(--muted);font-variant-numeric:tabular-nums}
+.hbars .c.ok em{color:var(--fg)}
+.hbars .ln{position:absolute;left:0;right:0;border-top:1px dashed var(--accent);pointer-events:none}
+.conf .slipb{margin-left:6px}
+.hopp{display:flex;gap:2px;margin-top:3px;font-size:11px;color:var(--muted)}.hopp span{flex:1;min-width:0;text-align:center}
+.hcap{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-bottom:2px}
 </style>
 <style>:root{padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}body{margin:0;font-size:15px}img{max-width:100%}[hidden]{display:none!important}</style>
 </head>
@@ -536,11 +552,21 @@ function renderPicks(){renderTotals();
     +(state.pgame==="ALL"&&D.props.length>40&&state.ptier==="ALL"?`<p class="muted small" style="grid-column:1/-1">Showing my top 40. Pick a game to see every prop for it.</p>`:"")
     :`<div class="panel empty" style="grid-column:1/-1">No picks at this confidence level for this game.</div>`;
 }
+/* how often this line hit in the last 5 and 10 games, from the player's own game log */
+const propVal=(w,s)=>s==="anytd"?(w[K.rtd]||0)+(w[K.rectd]||0):(w[K[s==="qbryd"?"ryd":s]]||0);
+function hitPanel(p){const pl=byId[p.id];if(!pl||!pl.wk.length)return "";
+  const G=pl.wk.slice(-10).map(w=>({wk:w[0],opp:w[1],v:propVal(w,p.stat)})),ok=g=>g.v>=p.line;
+  const box=n=>{const L=G.slice(-n),h=L.filter(ok).length,r=h/L.length;return `<div class="hit ${r>=.8?"g":r>=.6?"y":"r"}"><span>Last ${L.length}</span><b>${h}/${L.length}</b></div>`};
+  const mx=Math.max(p.line,...G.map(g=>g.v)),H=43;
+  return `<div class="hits">${box(5)}${G.length>5?box(10):""}</div>
+    <div><div class="hcap"><span>${esc(p.label)} by game</span><span>newest →</span></div>
+    <div class="hbars" role="img" aria-label="${esc(p.label)} in last ${G.length} games: ${G.map(g=>g.v).join(", ")}">${G.map(g=>`<div class="c ${ok(g)?"ok":""}" title="Week ${g.wk} vs ${g.opp}: ${fmt(g.v)} ${esc(p.label)} (${ok(g)?"hit":"miss"})"><em>${fmt(g.v)}</em><i style="height:${Math.max(2,g.v/mx*H)}px"></i></div>`).join("")}<div class="ln" style="bottom:${p.line/mx*H}px"></div></div>
+    <div class="hopp">${G.map(g=>`<span>${g.opp}</span>`).join("")}</div></div>`;}
 function pickCard(p){{const [tc_,tl]=tierOf(p);
     return `<article class="pick"><div class="top"><div><div class="who" data-id="${p.id}">${tm(p.team)} ${esc(p.name)}<span class="pos">${p.pos}</span>${injB(p.id)} <span class="muted small">${p.home?"vs":"at"} ${p.opp}</span></div>
       <div class="line" style="margin-top:6px">${p.line}+ ${esc(p.label)}<small>proj ${fmt(p.proj,1)}</small></div></div>
       <div class="conf"><div class="pct">${fmt(p.prob)}%</div><span class="tier ${tc_}">${tl}</span>${slipBtn({k:"p|"+p.id+"|"+p.stat,t:p.name+" "+p.line+"+ "+p.label,g:p.team+"@"+p.opp,prob:p.prob})}</div></div>
-      <div class="meter"><i style="width:${p.prob}%"></i></div>
+      ${hitPanel(p)}
       <ul>${p.reasons.map(r=>`<li>${esc(r)}</li>`).join("")}</ul>
       ${p.risk?`<div class="risk">Risk: ${esc(p.risk)}</div>`:""}</article>`}}
 
